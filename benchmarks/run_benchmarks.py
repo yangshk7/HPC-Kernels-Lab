@@ -23,6 +23,7 @@ if _SRC_DIR not in sys.path:
 
 from hpc_kernels.common import (  # noqa: E402
     attention_flops,
+    build_rope_cos_sin,
     flash_attention_numpy_ref,
     flash_attention_traffic_analysis,
     flash_attention_triton,
@@ -35,11 +36,23 @@ from hpc_kernels.common import (  # noqa: E402
     online_softmax_flops,
     online_softmax_numpy_ref,
     online_softmax_triton,
+    quant_gemm_traffic_analysis,
+    quantize_per_channel_int8,
     rmsnorm_bytes,
     rmsnorm_flops,
     rmsnorm_numpy_ref,
     rmsnorm_triton,
+    rope_bytes,
+    rope_flops,
+    rope_numpy_ref,
+    rope_traffic_analysis,
     standard_attention_numpy_ref,
+    swiglu_bytes,
+    swiglu_flops,
+    swiglu_numpy_ref,
+    swiglu_traffic_analysis,
+    w8a8_gemm_numpy_ref,
+    w8a16_gemm_numpy_ref,
 )
 from hpc_kernels.core import (  # noqa: E402
     HARDWARE_PRESETS,
@@ -142,6 +155,54 @@ def run_cpu_reference_benchmarks(iters: int = 10, warmup: int = 3) -> list[Bench
         )
     )
 
+    # Module A v0.2: Fused RoPE (1x8x256x128 FP32), SwiGLU (512x2048 FP32), W8A8/W8A16 INT8 GEMM (256x256x256)
+    x_rope = rng.standard_normal((1, 8, 256, 128)).astype(np.float32)
+    cos_r, sin_r = build_rope_cos_sin(256, 128, dtype=np.float32)
+    results.append(
+        benchmark_callable(
+            "common/rope/numpy_ref (1x8x256x128 FP32)",
+            lambda: rope_numpy_ref(x_rope, cos_r, sin_r),
+            warmup=warmup,
+            iters=iters,
+            flops=rope_flops(256, 8, 128),
+            bytes_moved=rope_bytes(256, 8, 128, dtype_bytes=4, fused=True),
+        )
+    )
+    gate_sw = rng.standard_normal((512, 2048)).astype(np.float32)
+    up_sw = rng.standard_normal((512, 2048)).astype(np.float32)
+    results.append(
+        benchmark_callable(
+            "common/swiglu/numpy_ref (512x2048 FP32)",
+            lambda: swiglu_numpy_ref(gate_sw, up_sw),
+            warmup=warmup,
+            iters=iters,
+            flops=swiglu_flops(512, 2048),
+            bytes_moved=swiglu_bytes(512, 2048, dtype_bytes=4, fused=True),
+        )
+    )
+    a_q, sa = quantize_per_channel_int8(a, axis=1)
+    b_q, sb = quantize_per_channel_int8(b, axis=0)
+    results.append(
+        benchmark_callable(
+            "common/w8a8_int8_gemm/numpy_ref (256x256x256 INT8)",
+            lambda: w8a8_gemm_numpy_ref(a_q, b_q, sa, sb),
+            warmup=warmup,
+            iters=iters,
+            flops=gemm_flops(m, n, k),
+            bytes_moved=quant_gemm_traffic_analysis(m, n, k).w8a8_bytes,
+        )
+    )
+    results.append(
+        benchmark_callable(
+            "common/w8a16_int8_gemm/numpy_ref (256x256x256 W8A16)",
+            lambda: w8a16_gemm_numpy_ref(a, b_q, sb),
+            warmup=warmup,
+            iters=iters,
+            flops=gemm_flops(m, n, k),
+            bytes_moved=quant_gemm_traffic_analysis(m, n, k).w8a16_bytes,
+        )
+    )
+
     # Module B: Keys Cubic 1D Complex Interpolation (Na=64, Nr=512, K=1024)
     na_c, nr_c, k_c = 64, 512, 1024
     sig_re = rng.standard_normal((na_c, nr_c)).astype(np.float32)
@@ -203,7 +264,14 @@ def render_analytical_tables(hardware: str = "H100_PCIE") -> tuple[str, dict[str
     """Build exact analytical H100 Roofline & HBM traffic-reduction Markdown tables."""
     hw = HARDWARE_PRESETS[hardware]
     lines: list[str] = []
-    payload: dict[str, Any] = {"hardware": hw.name, "gemm": [], "flash_attention": [], "backprojection": []}
+    payload: dict[str, Any] = {
+        "hardware": hw.name,
+        "gemm": [],
+        "flash_attention": [],
+        "llm_fusion": [],
+        "quant_gemm": [],
+        "backprojection": [],
+    }
 
     # 1. Analytical GEMM Roofline table
     lines.append(f"### Analytical Roofline — Tiled GEMM ({hw.name}, FP32 / FP16 Tensor)")
@@ -246,7 +314,38 @@ def render_analytical_tables(hardware: str = "H100_PCIE") -> tuple[str, dict[str
             f"| {rep.hbm_traffic_reduction:.2f}x |"
         )
 
-    # 3. Fused BP vs Naive Gather-Based BP Roofline Shift
+    # 3. Module A v0.2: LLM Elementwise Fusion (RoPE & SwiGLU) + INT8 Decode/Prefill Roofline
+    lines.append("")
+    lines.append(f"### Analytical HBM Fusion & INT8 Quantized Decode Roofline ({hw.name}, FP16/INT8)")
+    lines.append(
+        "| Operator / Shape | Unfused / FP16 HBM | Fused / Quant HBM | HBM Reduction | Roofline Speedup | Regime |"
+    )
+    lines.append("| :--- | ---: | ---: | ---: | ---: | :---: |")
+    for rep_f in (
+        rope_traffic_analysis(4096, 32, 128, dtype_bytes=2, hardware=hardware),
+        swiglu_traffic_analysis(4096, 11008, dtype_bytes=2, hardware=hardware),
+    ):
+        payload["llm_fusion"].append(asdict(rep_f))
+        lines.append(
+            f"| `{rep_f.operator} ({rep_f.shape_desc})` | {_format_mb(rep_f.unfused_hbm_bytes)} "
+            f"| {_format_mb(rep_f.fused_hbm_bytes)} | **{rep_f.hbm_traffic_reduction:.2f}x** "
+            f"| **{rep_f.hbm_traffic_reduction:.2f}x** | memory-bound |"
+        )
+    for mq, nq, kq, phase in [(1, 4096, 4096, "decode M=1"), (16, 4096, 4096, "decode M=16"), (2048, 4096, 4096, "prefill M=2048")]:
+        qrep = quant_gemm_traffic_analysis(mq, nq, kq, hardware=hardware)
+        payload["quant_gemm"].append(asdict(qrep))
+        lines.append(
+            f"| `W8A16 GEMM ({phase}, 4096x4096)` | {_format_mb(qrep.fp16_bytes)} "
+            f"| {_format_mb(qrep.w8a16_bytes)} | **{qrep.w8a16_hbm_reduction:.2f}x** "
+            f"| **{qrep.w8a16_roofline_speedup:.2f}x** | {qrep.w8a16_regime} |"
+        )
+        lines.append(
+            f"| `W8A8 INT8 GEMM ({phase}, 4096x4096)` | {_format_mb(qrep.fp16_bytes)} "
+            f"| {_format_mb(qrep.w8a8_bytes)} | **{qrep.w8a8_hbm_reduction:.2f}x** "
+            f"| **{qrep.w8a8_roofline_speedup:.2f}x** | int8-tc |"
+        )
+
+    # 4. Fused BP vs Naive Gather-Based BP Roofline Shift
     lines.append("")
     lines.append(f"### Analytical HBM Traffic & Roofline Shift — Fused BP vs. Naive Gather BP ({hw.name}, FP32)")
     lines.append(
@@ -436,7 +535,7 @@ def main() -> int:
     parser.add_argument("--json-out", type=Path, default=None, help="Optional JSON report path.")
     args = parser.parse_args()
 
-    print(f"# HPC-Kernels-Lab v0.1 Benchmark Report ({platform.system()} / {platform.machine()})\n")
+    print(f"# HPC-Kernels-Lab v0.2 Benchmark Report ({platform.system()} / {platform.machine()})\n")
     print("## 1. Local CPU Reference Benchmarks (Verified Execution)\n")
     cpu_results = run_cpu_reference_benchmarks(iters=args.iters, warmup=args.warmup)
     print(render_markdown_table(cpu_results))

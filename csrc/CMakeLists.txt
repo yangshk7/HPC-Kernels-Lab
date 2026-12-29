@@ -19,6 +19,8 @@ if(HPC_KERNELS_ENABLE_CUDA)
     set(HPC_KERNELS_COMMON_CUDA_SOURCES
         common/tiled_gemm.cu
         common/fused_softmax.cu
+        common/fused_rope_swiglu.cu
+        common/int8_gemm.cu
     )
 
     set(HPC_KERNELS_DIFF_SAR_CUDA_SOURCES

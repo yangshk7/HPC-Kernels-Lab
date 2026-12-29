@@ -1,4 +1,4 @@
-"""Module A: Universal AI Infrastructure operators (GEMM, Online Softmax, RMSNorm, FlashAttention-2)."""
+"""Module A: Universal AI Infrastructure operators (GEMM, Softmax, RMSNorm, FlashAttention-2, RoPE, SwiGLU, INT8 GEMM)."""
 
 from hpc_kernels.common.flash_attention import (
     FlashAttentionTrafficReport,
@@ -28,11 +28,44 @@ from hpc_kernels.common.gemm import (
     gemm_roofline_spec,
     gemm_triton,
 )
+from hpc_kernels.common.quant_gemm import (
+    QuantErrorReport,
+    QuantGemmRooflineReport,
+    compute_quantization_error,
+    dequantize_per_channel_int8,
+    quant_gemm_traffic_analysis,
+    quantize_per_channel_int8,
+    w8a8_gemm_numpy_ref,
+    w8a8_gemm_triton,
+    w8a16_gemm_numpy_ref,
+)
+from hpc_kernels.common.rope_swiglu import (
+    FusionTrafficReport,
+    build_rope_cos_sin,
+    rope_backward_numpy_ref,
+    rope_bytes,
+    rope_flops,
+    rope_numpy_ref,
+    rope_traffic_analysis,
+    rope_triton,
+    swiglu_backward_numpy_ref,
+    swiglu_bytes,
+    swiglu_flops,
+    swiglu_numpy_ref,
+    swiglu_traffic_analysis,
+    swiglu_triton,
+)
 
 __all__ = [
     "FlashAttentionTrafficReport",
+    "FusionTrafficReport",
     "GemmRooflineSpec",
+    "QuantErrorReport",
+    "QuantGemmRooflineReport",
     "attention_flops",
+    "build_rope_cos_sin",
+    "compute_quantization_error",
+    "dequantize_per_channel_int8",
     "flash_attention_numpy_ref",
     "flash_attention_traffic_analysis",
     "flash_attention_triton",
@@ -46,10 +79,27 @@ __all__ = [
     "online_softmax_flops",
     "online_softmax_numpy_ref",
     "online_softmax_triton",
+    "quant_gemm_traffic_analysis",
+    "quantize_per_channel_int8",
     "rmsnorm_backward_numpy_ref",
     "rmsnorm_bytes",
     "rmsnorm_flops",
     "rmsnorm_numpy_ref",
     "rmsnorm_triton",
+    "rope_backward_numpy_ref",
+    "rope_bytes",
+    "rope_flops",
+    "rope_numpy_ref",
+    "rope_traffic_analysis",
+    "rope_triton",
     "standard_attention_numpy_ref",
+    "swiglu_backward_numpy_ref",
+    "swiglu_bytes",
+    "swiglu_flops",
+    "swiglu_numpy_ref",
+    "swiglu_traffic_analysis",
+    "swiglu_triton",
+    "w8a8_gemm_numpy_ref",
+    "w8a8_gemm_triton",
+    "w8a16_gemm_numpy_ref",
 ]
