@@ -1,0 +1,45 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.eggs/
+build/
+dist/
+.pytest_cache/
+.pytest_tmp/
+.ruff_cache/
+.mypy_cache/
+.coverage
+htmlcov/
+
+# Virtual environments
+.venv/
+venv/
+env/
+
+# Native CUDA / C++ / Profiling artifacts
+*.so
+*.pyd
+*.dll
+*.dylib
+*.o
+*.obj
+*.lib
+*.exp
+*.a
+*.ptx
+*.cubin
+*.fatbin
+*.nsys-rep
+*.ncu-rep
+*.qdrep
+*.sqlite
+cmake-build-*/
+benchmarks/runs/
+
+# OS / Editor
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
