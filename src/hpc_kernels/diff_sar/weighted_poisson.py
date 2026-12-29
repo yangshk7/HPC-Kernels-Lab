@@ -11,8 +11,6 @@ from dataclasses import dataclass
 from typing import Any
 
 import numpy as np
-from scipy.fft import dctn, idctn
-from scipy.sparse.linalg import LinearOperator, cg
 
 from hpc_kernels.core.roofline import HARDWARE_PRESETS
 from hpc_kernels.core.spec import register_kernel
@@ -133,17 +131,23 @@ def weighted_laplacian_2d_numpy_ref(
 
 
 def dct_neumann_poisson_numpy_ref(rhs: np.ndarray) -> np.ndarray:
-    """Exact O(N log N) Type-II DCT inverse of uniform 2D discrete Neumann Laplacian (zero-mean gauge)."""
+    """Exact O(N log N) pure-NumPy inverse of uniform 2D discrete Neumann Laplacian (zero-mean gauge).
+
+    Uses even mirror extension (2*Nx x 2*Ny) + real FFT (mathematically identical to Type-II DCT)
+    with zero SciPy dependency.
+    """
     r = np.asarray(rhs, dtype=np.float64)
     nx, ny = r.shape
-    ix = np.arange(nx, dtype=np.float64)[:, None]
-    iy = np.arange(ny, dtype=np.float64)[None, :]
-    eig = (2.0 - 2.0 * np.cos(np.pi * ix / nx)) + (2.0 - 2.0 * np.cos(np.pi * iy / ny))
-    r_hat = dctn(r, type=2, norm="ortho")
-    u_hat = np.zeros_like(r_hat)
+    r_pad = np.concatenate([r, r[::-1, :]], axis=0)
+    r_pad = np.concatenate([r_pad, r_pad[:, ::-1]], axis=1)
+    f_rhs = np.fft.rfft2(r_pad)
+    kx = np.fft.fftfreq(2 * nx)[:, None] * 2.0 * np.pi
+    ky = np.fft.rfftfreq(2 * ny)[None, :] * 2.0 * np.pi
+    eig = (2.0 - 2.0 * np.cos(kx)) + (2.0 - 2.0 * np.cos(ky))
+    f_u = np.zeros_like(f_rhs)
     nz = eig > 1e-12
-    u_hat[nz] = r_hat[nz] / eig[nz]
-    u = idctn(u_hat, type=2, norm="ortho")
+    f_u[nz] = f_rhs[nz] / eig[nz]
+    u = np.fft.irfft2(f_u, s=r_pad.shape)[:nx, :ny]
     return u - float(np.mean(u))
 
 
@@ -153,7 +157,7 @@ def dct_neumann_poisson_numpy_ref(rhs: np.ndarray) -> np.ndarray:
     backend="numpy_ref",
     dtypes=("float64",),
     supports_backward=False,
-    description="SPD DCT-preconditioned Conjugate Gradient solver for masked 2D weighted Neumann Poisson PDEs.",
+    description="Pure-NumPy SPD Neumann-FFT-preconditioned CG solver for masked 2D weighted Poisson PDEs.",
 )
 def solve_weighted_poisson_pcg_numpy_ref(
     gx: np.ndarray,
@@ -167,7 +171,7 @@ def solve_weighted_poisson_pcg_numpy_ref(
     maxiter: int = 120,
     tol: float = 1e-6,
 ) -> tuple[np.ndarray, int]:
-    """Solve ``min_u sum w_e (grad_e u - g_e)^2 + sum w_pin (u - u_pin)^2`` via SPD DCT-PCG."""
+    """Solve ``min_u sum w_e (grad_e u - g_e)^2 + sum w_pin (u - u_pin)^2`` via pure-NumPy SPD PCG."""
     nx, ny = gx.shape[0] + 1, gx.shape[1]
     if gy.shape != (nx, ny - 1):
         raise ValueError(f"Expected gx {(nx - 1, ny)} and gy {(nx, ny - 1)}, got {gx.shape} and {gy.shape}")
@@ -192,20 +196,45 @@ def solve_weighted_poisson_pcg_numpy_ref(
         diag_pin = np.full((nx, ny), 1e-8, dtype=np.float64)
 
     dc_diag = max(float(np.mean(diag_pin)), 1e-6)
-    n_tot = nx * ny
 
-    def matvec(v: np.ndarray) -> np.ndarray:
-        return weighted_laplacian_2d_numpy_ref(v.reshape(nx, ny), wx_eff, wy_eff, diag_pin=diag_pin).ravel()
+    def matvec(arr: np.ndarray) -> np.ndarray:
+        return weighted_laplacian_2d_numpy_ref(arr, wx_eff, wy_eff, diag_pin=diag_pin)
 
-    def precond(v: np.ndarray) -> np.ndarray:
-        arr = v.reshape(nx, ny)
+    def precond(arr: np.ndarray) -> np.ndarray:
         mv = float(np.mean(arr))
-        return (dct_neumann_poisson_numpy_ref(arr - mv) + mv / dc_diag).ravel()
+        return dct_neumann_poisson_numpy_ref(arr - mv) + mv / dc_diag
 
-    op_a = LinearOperator((n_tot, n_tot), matvec=matvec, dtype=np.float64)
-    op_m = LinearOperator((n_tot, n_tot), matvec=precond, dtype=np.float64)
-    sol, info = cg(op_a, rhs.ravel(), M=op_m, rtol=tol, maxiter=maxiter)
-    return sol.reshape(nx, ny), int(info)
+    # Exact pure-NumPy Preconditioned Conjugate Gradient loop (zero external solver dependency).
+    u = np.zeros((nx, ny), dtype=np.float64)
+    r = rhs.copy()
+    rhs_norm = max(float(np.linalg.norm(rhs)), 1e-15)
+    z = precond(r)
+    p = z.copy()
+    rz = float(np.sum(r * z))
+
+    converged = False
+    for _ in range(int(maxiter)):
+        if float(np.linalg.norm(r)) <= tol * rhs_norm:
+            converged = True
+            break
+        ap = matvec(p)
+        pap = float(np.sum(p * ap))
+        if pap <= 1e-30:
+            converged = True
+            break
+        alpha = rz / pap
+        u = u + alpha * p
+        r = r - alpha * ap
+        if float(np.linalg.norm(r)) <= tol * rhs_norm:
+            converged = True
+            break
+        z = precond(r)
+        rz_new = float(np.sum(r * z))
+        beta = rz_new / max(rz, 1e-30)
+        p = z + beta * p
+        rz = rz_new
+
+    return u, (0 if converged else int(maxiter))
 
 
 if triton is not None and tl is not None:  # pragma: no cover - GPU execution path
