@@ -8,6 +8,17 @@ from hpc_kernels.common.flash_attention import (
     flash_attention_triton,
     standard_attention_numpy_ref,
 )
+from hpc_kernels.common.fp8_gemm import (
+    FP8_E4M3FN_MAX,
+    FP8GemmRooflineReport,
+    dequantize_fp8_blockwise,
+    fp8_block_gemm_numpy_ref,
+    fp8_block_gemm_triton,
+    fp8_e4m3fn_decode,
+    fp8_e4m3fn_encode,
+    fp8_gemm_traffic_analysis,
+    quantize_fp8_blockwise,
+)
 from hpc_kernels.common.fused_norm_softmax import (
     online_softmax_backward_numpy_ref,
     online_softmax_bytes,
@@ -27,6 +38,13 @@ from hpc_kernels.common.gemm import (
     gemm_numpy_ref,
     gemm_roofline_spec,
     gemm_triton,
+)
+from hpc_kernels.common.paged_attention import (
+    PagedAttentionRooflineReport,
+    paged_attention_flops,
+    paged_attention_numpy_ref,
+    paged_attention_traffic_analysis,
+    paged_attention_triton,
 )
 from hpc_kernels.common.quant_gemm import (
     QuantErrorReport,
@@ -57,18 +75,27 @@ from hpc_kernels.common.rope_swiglu import (
 )
 
 __all__ = [
+    "FP8GemmRooflineReport",
+    "FP8_E4M3FN_MAX",
     "FlashAttentionTrafficReport",
     "FusionTrafficReport",
     "GemmRooflineSpec",
+    "PagedAttentionRooflineReport",
     "QuantErrorReport",
     "QuantGemmRooflineReport",
     "attention_flops",
     "build_rope_cos_sin",
     "compute_quantization_error",
+    "dequantize_fp8_blockwise",
     "dequantize_per_channel_int8",
     "flash_attention_numpy_ref",
     "flash_attention_traffic_analysis",
     "flash_attention_triton",
+    "fp8_block_gemm_numpy_ref",
+    "fp8_block_gemm_triton",
+    "fp8_e4m3fn_decode",
+    "fp8_e4m3fn_encode",
+    "fp8_gemm_traffic_analysis",
     "gemm_bytes",
     "gemm_flops",
     "gemm_numpy_ref",
@@ -79,7 +106,12 @@ __all__ = [
     "online_softmax_flops",
     "online_softmax_numpy_ref",
     "online_softmax_triton",
+    "paged_attention_flops",
+    "paged_attention_numpy_ref",
+    "paged_attention_traffic_analysis",
+    "paged_attention_triton",
     "quant_gemm_traffic_analysis",
+    "quantize_fp8_blockwise",
     "quantize_per_channel_int8",
     "rmsnorm_backward_numpy_ref",
     "rmsnorm_bytes",

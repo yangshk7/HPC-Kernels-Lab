@@ -19,8 +19,11 @@ CUDA_SOURCES = [
     "csrc/common/fused_softmax.cu",
     "csrc/common/fused_rope_swiglu.cu",
     "csrc/common/int8_gemm.cu",
+    "csrc/common/paged_attention.cu",
+    "csrc/common/fp8_gemm.cu",
     "csrc/diff_sar/fused_keys_cubic.cu",
     "csrc/diff_sar/fused_bp.cu",
+    "csrc/diff_sar/weighted_laplacian.cu",
 ]
 
 
@@ -51,7 +54,7 @@ def build_extension() -> None:
     )
     setup(
         name="hpc-kernels-cuda-ext",
-        version="0.2.0",
+        version="0.3.0",
         ext_modules=[ext],
         cmdclass={"build_ext": BuildExtension},
     )

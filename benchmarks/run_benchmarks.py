@@ -27,6 +27,8 @@ from hpc_kernels.common import (  # noqa: E402
     flash_attention_numpy_ref,
     flash_attention_traffic_analysis,
     flash_attention_triton,
+    fp8_block_gemm_numpy_ref,
+    fp8_gemm_traffic_analysis,
     gemm_bytes,
     gemm_flops,
     gemm_numpy_ref,
@@ -36,7 +38,11 @@ from hpc_kernels.common import (  # noqa: E402
     online_softmax_flops,
     online_softmax_numpy_ref,
     online_softmax_triton,
+    paged_attention_flops,
+    paged_attention_numpy_ref,
+    paged_attention_traffic_analysis,
     quant_gemm_traffic_analysis,
+    quantize_fp8_blockwise,
     quantize_per_channel_int8,
     rmsnorm_bytes,
     rmsnorm_flops,
@@ -71,6 +77,9 @@ from hpc_kernels.diff_sar import (  # noqa: E402
     keys_cubic_traffic_analysis,
     synthesize_point_target_echo,
     two_way_wavenumber,
+    weighted_laplacian_2d_numpy_ref,
+    weighted_laplacian_flops,
+    weighted_laplacian_traffic_analysis,
 )
 
 
@@ -203,6 +212,53 @@ def run_cpu_reference_benchmarks(iters: int = 10, warmup: int = 3) -> list[Bench
         )
     )
 
+    # Module A v0.3: PagedAttention GQA Decode (B=4, H=8/2, ctx=128, D=64) & FP8 E4M3FN Block GEMM (128x128x128)
+    pa_q = rng.standard_normal((4, 8, 64)).astype(np.float32)
+    pa_k = rng.standard_normal((64, 2, 16, 64)).astype(np.float32)
+    pa_v = rng.standard_normal((64, 2, 16, 64)).astype(np.float32)
+    pa_bt = np.arange(32, dtype=np.int32).reshape(4, 8)
+    pa_cl = np.full(4, 128, dtype=np.int32)
+    pa_rf = paged_attention_traffic_analysis(4, 8, 2, 64, 128, 1024, block_size=16, dtype_bytes=4)
+    results.append(
+        benchmark_callable(
+            "common/paged_attention/numpy_ref (B=4,H=8/2,ctx=128)",
+            lambda: paged_attention_numpy_ref(pa_q, pa_k, pa_v, pa_bt, pa_cl),
+            warmup=warmup,
+            iters=iters,
+            flops=paged_attention_flops(4, 8, 128, 64),
+            bytes_moved=pa_rf.decode_hbm_bytes,
+        )
+    )
+    fp8_a, fp8_sa = quantize_fp8_blockwise(a[:128, :128], block_rows=1, block_cols=64)
+    fp8_b, fp8_sb = quantize_fp8_blockwise(b[:128, :128], block_rows=64, block_cols=64)
+    fp8_rf = fp8_gemm_traffic_analysis(128, 128, 128, block_k=64, block_n=64)
+    results.append(
+        benchmark_callable(
+            "common/fp8_block_gemm/numpy_ref (128x128x128 E4M3)",
+            lambda: fp8_block_gemm_numpy_ref(fp8_a, fp8_b, fp8_sa, fp8_sb, block_k=64, block_n=64),
+            warmup=warmup,
+            iters=iters,
+            flops=fp8_rf.flops,
+            bytes_moved=fp8_rf.fp8_bytes,
+        )
+    )
+
+    # Module B v0.3: Generic 2D Weighted Neumann Laplacian (256x256 FP32)
+    wl_u = rng.standard_normal((256, 256)).astype(np.float32)
+    wl_wx = rng.uniform(0.1, 1.0, size=(255, 256)).astype(np.float32)
+    wl_wy = rng.uniform(0.1, 1.0, size=(256, 255)).astype(np.float32)
+    wl_rf = weighted_laplacian_traffic_analysis(256, 256, dtype_bytes=4)
+    results.append(
+        benchmark_callable(
+            "diff_sar/weighted_laplacian_2d/numpy_ref (256x256 FP32)",
+            lambda: weighted_laplacian_2d_numpy_ref(wl_u, wl_wx, wl_wy),
+            warmup=warmup,
+            iters=iters,
+            flops=weighted_laplacian_flops(256, 256),
+            bytes_moved=wl_rf.halo_tiled_hbm_bytes_per_iter,
+        )
+    )
+
     # Module B: Keys Cubic 1D Complex Interpolation (Na=64, Nr=512, K=1024)
     na_c, nr_c, k_c = 64, 512, 1024
     sig_re = rng.standard_normal((na_c, nr_c)).astype(np.float32)
@@ -270,6 +326,7 @@ def render_analytical_tables(hardware: str = "H100_PCIE") -> tuple[str, dict[str
         "flash_attention": [],
         "llm_fusion": [],
         "quant_gemm": [],
+        "v03_serving_pde": [],
         "backprojection": [],
     }
 
@@ -345,7 +402,29 @@ def render_analytical_tables(hardware: str = "H100_PCIE") -> tuple[str, dict[str
             f"| **{qrep.w8a8_roofline_speedup:.2f}x** | int8-tc |"
         )
 
-    # 4. Fused BP vs Naive Gather-Based BP Roofline Shift
+    # 4. Module A/B v0.3: PagedAttention KV Capacity, FP8 Hopper Tensor Core & 2D Halo-Tiled Stencil
+    lines.append("")
+    lines.append(f"### Analytical v0.3 Serving, FP8 Hopper Tensor Core & 2D PDE Stencil Roofline ({hw.name})")
+    lines.append("| Operator / Workload | Baseline Metric | Optimized Metric | Gain / Reduction | Regime |")
+    lines.append("| :--- | ---: | ---: | ---: | :---: |")
+    pa_rep = paged_attention_traffic_analysis(32, 32, 8, 128, 512, 4096, block_size=16, dtype_bytes=2, hardware=hardware)
+    fp8_rep = fp8_gemm_traffic_analysis(2048, 4096, 4096, block_k=128, block_n=128, hardware=hardware)
+    wl_rep = weighted_laplacian_traffic_analysis(1024, 1024, tile_xy=16, dtype_bytes=4, hardware=hardware)
+    payload["v03_serving_pde"].extend([asdict(pa_rep), asdict(fp8_rep), asdict(wl_rep)])
+    lines.append(
+        f"| `PagedAttention KV-Cache (B=32, avg=512/max=4096)` | {_format_mb(pa_rep.static_kv_reserved_bytes)} "
+        f"| {_format_mb(pa_rep.paged_kv_allocated_bytes)} | **{pa_rep.memory_capacity_gain:.2f}x capacity** | {pa_rep.regime} |"
+    )
+    lines.append(
+        f"| `FP8 E4M3FN Block GEMM (2048x4096x4096)` | {fp8_rep.fp16_min_ms:.4f} ms (FP16) "
+        f"| {fp8_rep.fp8_min_ms:.4f} ms (FP8) | **{fp8_rep.roofline_speedup:.2f}x TC speedup** | {fp8_rep.fp8_regime} |"
+    )
+    lines.append(
+        f"| `2D Weighted Laplacian SMEM Halo (1024x1024)` | {_format_mb(wl_rep.naive_hbm_bytes_per_iter)}/it "
+        f"| {_format_mb(wl_rep.halo_tiled_hbm_bytes_per_iter)}/it | **{wl_rep.hbm_traffic_reduction:.2f}x HBM cut** | {wl_rep.regime} |"
+    )
+
+    # 5. Fused BP vs Naive Gather-Based BP Roofline Shift
     lines.append("")
     lines.append(f"### Analytical HBM Traffic & Roofline Shift — Fused BP vs. Naive Gather BP ({hw.name}, FP32)")
     lines.append(
@@ -535,7 +614,7 @@ def main() -> int:
     parser.add_argument("--json-out", type=Path, default=None, help="Optional JSON report path.")
     args = parser.parse_args()
 
-    print(f"# HPC-Kernels-Lab v0.2 Benchmark Report ({platform.system()} / {platform.machine()})\n")
+    print(f"# HPC-Kernels-Lab v0.3 Benchmark Report ({platform.system()} / {platform.machine()})\n")
     print("## 1. Local CPU Reference Benchmarks (Verified Execution)\n")
     cpu_results = run_cpu_reference_benchmarks(iters=args.iters, warmup=args.warmup)
     print(render_markdown_table(cpu_results))

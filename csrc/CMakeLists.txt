@@ -21,11 +21,14 @@ if(HPC_KERNELS_ENABLE_CUDA)
         common/fused_softmax.cu
         common/fused_rope_swiglu.cu
         common/int8_gemm.cu
+        common/paged_attention.cu
+        common/fp8_gemm.cu
     )
 
     set(HPC_KERNELS_DIFF_SAR_CUDA_SOURCES
         diff_sar/fused_keys_cubic.cu
         diff_sar/fused_bp.cu
+        diff_sar/weighted_laplacian.cu
     )
 
     add_library(hpc_kernels_common_cuda STATIC ${HPC_KERNELS_COMMON_CUDA_SOURCES})

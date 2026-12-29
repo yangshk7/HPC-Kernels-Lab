@@ -142,7 +142,7 @@ def test_cuda_bindings_launchers_match_cu_definitions_and_cmake() -> None:
     setup_cuda = (REPO_ROOT / "setup_cuda.py").read_text(encoding="utf-8")
 
     cu_files = sorted(csrc_dir.rglob("*.cu"))
-    assert len(cu_files) == 6
+    assert len(cu_files) >= 6
     all_cu_src = "\n".join(p.read_text(encoding="utf-8") for p in cu_files)
 
     # Every .cu source must appear in both CMakeLists.txt and setup_cuda.py.

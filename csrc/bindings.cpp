@@ -36,6 +36,14 @@ cudaError_t launch_fused_swiglu_bwd_f32(
 cudaError_t launch_int8_gemm_dp4a(
     const int8_t* A, const int8_t* B, const float* scale_a, const float* scale_b,
     float* C, int M, int N, int K, cudaStream_t stream);
+cudaError_t launch_paged_attention_f32(
+    const float* q, const float* k_cache, const float* v_cache,
+    const int32_t* block_tables, const int32_t* context_lens, float* out,
+    int batch_size, int num_heads, int num_kv_heads, int block_size,
+    int head_dim, int max_blocks_per_seq, float scale, cudaStream_t stream);
+cudaError_t launch_fp8_block_gemm_f32(
+    const uint8_t* A, const uint8_t* B, const float* scale_a, const float* scale_b,
+    float* C, int M, int N, int K, int block_k, int block_n, cudaStream_t stream);
 
 }  // namespace hpc_kernels::common
 
@@ -58,6 +66,9 @@ cudaError_t launch_fused_bp_bwd_f32(
     const float* echo_re, const float* echo_im, const float* apc_pos, const float* grid_xyz,
     float* grad_echo_re, float* grad_echo_im, float* grad_apc_pos,
     int na, int nr, int k_len, float r0, float dr, float wavenumber, cudaStream_t stream);
+cudaError_t launch_weighted_laplacian_2d_f32(
+    const float* u, const float* wx, const float* wy, const float* diag_pin,
+    float* out, int nx, int ny, cudaStream_t stream);
 
 }  // namespace hpc_kernels::diff_sar
 
@@ -298,10 +309,70 @@ std::tuple<torch::Tensor, torch::Tensor, torch::Tensor> py_fused_bp_bwd_f32(
     return {grad_echo_re, grad_echo_im, grad_apc_pos};
 }
 
+torch::Tensor py_paged_attention_f32(
+    torch::Tensor q, torch::Tensor k_cache, torch::Tensor v_cache,
+    torch::Tensor block_tables, torch::Tensor context_lens, double scale) {
+    check_cuda_f32(q, "q");
+    check_cuda_f32(k_cache, "k_cache");
+    check_cuda_f32(v_cache, "v_cache");
+    TORCH_CHECK(block_tables.is_cuda() && block_tables.scalar_type() == torch::kInt32 && block_tables.is_contiguous(), "block_tables must be CUDA int32");
+    TORCH_CHECK(context_lens.is_cuda() && context_lens.scalar_type() == torch::kInt32 && context_lens.is_contiguous(), "context_lens must be CUDA int32");
+    auto out = torch::empty_like(q);
+    auto stream = c10::cuda::getCurrentCUDAStream().stream();
+    check_cuda_err(
+        hpc_kernels::common::launch_paged_attention_f32(
+            q.data_ptr<float>(), k_cache.data_ptr<float>(), v_cache.data_ptr<float>(),
+            block_tables.data_ptr<int32_t>(), context_lens.data_ptr<int32_t>(), out.data_ptr<float>(),
+            static_cast<int>(q.size(0)), static_cast<int>(q.size(1)), static_cast<int>(k_cache.size(1)),
+            static_cast<int>(k_cache.size(2)), static_cast<int>(q.size(2)),
+            static_cast<int>(block_tables.size(1)), static_cast<float>(scale), stream),
+        "paged_attention_f32");
+    return out;
+}
+
+torch::Tensor py_fp8_block_gemm_f32(
+    torch::Tensor a_u8, torch::Tensor b_u8, torch::Tensor scale_a, torch::Tensor scale_b,
+    int block_k, int block_n) {
+    TORCH_CHECK(a_u8.is_cuda() && a_u8.scalar_type() == torch::kUInt8 && a_u8.is_contiguous(), "A must be CUDA uint8 FP8");
+    TORCH_CHECK(b_u8.is_cuda() && b_u8.scalar_type() == torch::kUInt8 && b_u8.is_contiguous(), "B must be CUDA uint8 FP8");
+    check_cuda_f32(scale_a, "scale_a");
+    check_cuda_f32(scale_b, "scale_b");
+    auto c = torch::empty({a_u8.size(0), b_u8.size(1)}, scale_a.options());
+    auto stream = c10::cuda::getCurrentCUDAStream().stream();
+    check_cuda_err(
+        hpc_kernels::common::launch_fp8_block_gemm_f32(
+            a_u8.data_ptr<uint8_t>(), b_u8.data_ptr<uint8_t>(),
+            scale_a.data_ptr<float>(), scale_b.data_ptr<float>(), c.data_ptr<float>(),
+            static_cast<int>(a_u8.size(0)), static_cast<int>(b_u8.size(1)), static_cast<int>(a_u8.size(1)),
+            block_k, block_n, stream),
+        "fp8_block_gemm_f32");
+    return c;
+}
+
+torch::Tensor py_weighted_laplacian_2d_f32(
+    torch::Tensor u, torch::Tensor wx, torch::Tensor wy, c10::optional<torch::Tensor> diag_pin) {
+    check_cuda_f32(u, "u");
+    check_cuda_f32(wx, "wx");
+    check_cuda_f32(wy, "wy");
+    const float* diag_ptr = nullptr;
+    if (diag_pin.has_value()) {
+        check_cuda_f32(diag_pin.value(), "diag_pin");
+        diag_ptr = diag_pin.value().data_ptr<float>();
+    }
+    auto out = torch::empty_like(u);
+    auto stream = c10::cuda::getCurrentCUDAStream().stream();
+    check_cuda_err(
+        hpc_kernels::diff_sar::launch_weighted_laplacian_2d_f32(
+            u.data_ptr<float>(), wx.data_ptr<float>(), wy.data_ptr<float>(), diag_ptr,
+            out.data_ptr<float>(), static_cast<int>(u.size(0)), static_cast<int>(u.size(1)), stream),
+        "weighted_laplacian_2d_f32");
+    return out;
+}
+
 }  // namespace
 
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
-    m.doc() = "HPC-Kernels-Lab native CUDA C++20 kernels (Module A AI Infra + Module B Differentiable Radar Physics)";
+    m.doc() = "HPC-Kernels-Lab native CUDA C++20 kernels (Module A AI Infra + Module B Differentiable Radar/PDE Physics)";
     m.def("tiled_gemm_f32", &py_tiled_gemm_f32, "Tiled SMEM/float4 FP32 GEMM", py::arg("a"), py::arg("b"), py::arg("vec4") = true);
     m.def("fused_online_softmax_f32", &py_fused_online_softmax_f32, "Warp-shuffle Online Softmax FP32");
     m.def("fused_rmsnorm_f32", &py_fused_rmsnorm_f32, "Fused Warp-Shuffle RMSNorm FP32", py::arg("x"), py::arg("w"), py::arg("eps") = 1e-6);
@@ -310,8 +381,11 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     m.def("fused_swiglu_fwd_f32", &py_fused_swiglu_fwd_f32, "Vectorized Fused SwiGLU Forward FP32");
     m.def("fused_swiglu_bwd_f32", &py_fused_swiglu_bwd_f32, "Fused SwiGLU Backward FP32");
     m.def("int8_gemm_dp4a", &py_int8_gemm_dp4a, "Tiled __dp4a W8A8 INT8 GEMM");
+    m.def("paged_attention_f32", &py_paged_attention_f32, "Warp-Reduced PagedAttention KV-Cache Decode FP32");
+    m.def("fp8_block_gemm_f32", &py_fp8_block_gemm_f32, "Block-Scaled FP8 E4M3FN GEMM FP32", py::arg("a_u8"), py::arg("b_u8"), py::arg("scale_a"), py::arg("scale_b"), py::arg("block_k") = 128, py::arg("block_n") = 128);
     m.def("fused_keys_cubic_fwd_f32", &py_fused_keys_cubic_fwd_f32, "Fused Keys Cubic Complex Interpolation Forward FP32");
     m.def("fused_keys_cubic_bwd_f32", &py_fused_keys_cubic_bwd_f32, "Fused Keys Cubic Complex Interpolation Backward FP32");
     m.def("fused_bp_fwd_f32", &py_fused_bp_fwd_f32, "Register-Fused Time-Domain BP Forward FP32");
     m.def("fused_bp_bwd_f32", &py_fused_bp_bwd_f32, "Warp-Reduced Time-Domain BP Backward FP32");
+    m.def("weighted_laplacian_2d_f32", &py_weighted_laplacian_2d_f32, "Halo-Tiled 2D Weighted Neumann Laplacian FP32", py::arg("u"), py::arg("wx"), py::arg("wy"), py::arg("diag_pin") = py::none());
 }
