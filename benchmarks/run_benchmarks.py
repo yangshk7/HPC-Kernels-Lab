@@ -1,0 +1,472 @@
+"""Reproducible CPU reference, analytical H100 Roofline, and optional GPU Triton benchmark runner.
+
+Runs cleanly on CPU-only hosts (measuring verified NumPy reference timings and exact analytical
+HBM traffic / Roofline projections) and automatically unlocks CUDA-event-timed Triton vs PyTorch
+benchmarks when PyTorch + Triton + an NVIDIA GPU are available.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import platform
+import sys
+from dataclasses import asdict
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+
+_SRC_DIR = str(Path(__file__).resolve().parents[1] / "src")
+if _SRC_DIR not in sys.path:
+    sys.path.insert(0, _SRC_DIR)
+
+from hpc_kernels.common import (  # noqa: E402
+    attention_flops,
+    flash_attention_numpy_ref,
+    flash_attention_traffic_analysis,
+    flash_attention_triton,
+    gemm_bytes,
+    gemm_flops,
+    gemm_numpy_ref,
+    gemm_roofline_spec,
+    gemm_triton,
+    online_softmax_bytes,
+    online_softmax_flops,
+    online_softmax_numpy_ref,
+    online_softmax_triton,
+    rmsnorm_bytes,
+    rmsnorm_flops,
+    rmsnorm_numpy_ref,
+    rmsnorm_triton,
+    standard_attention_numpy_ref,
+)
+from hpc_kernels.core import (  # noqa: E402
+    HARDWARE_PRESETS,
+    BenchmarkResult,
+    benchmark_callable,
+    render_markdown_table,
+)
+from hpc_kernels.diff_sar import (  # noqa: E402
+    backprojection_flops,
+    backprojection_numpy_ref,
+    backprojection_traffic_analysis,
+    backprojection_triton,
+    keys_cubic_flops,
+    keys_cubic_interp_numpy_ref,
+    keys_cubic_interp_triton,
+    keys_cubic_traffic_analysis,
+    synthesize_point_target_echo,
+    two_way_wavenumber,
+)
+
+
+def _format_mb(n_bytes: float) -> str:
+    return f"{n_bytes / (1024.0 * 1024.0):.2f} MB"
+
+
+def run_cpu_reference_benchmarks(iters: int = 10, warmup: int = 3) -> list[BenchmarkResult]:
+    """Benchmark NumPy CPU reference oracles for Module A and Module B."""
+    rng = np.random.default_rng(42)
+    results: list[BenchmarkResult] = []
+
+    # Module A: GEMM 256x256x256 FP32
+    m, n, k = 256, 256, 256
+    a = rng.standard_normal((m, k)).astype(np.float32)
+    b = rng.standard_normal((k, n)).astype(np.float32)
+    results.append(
+        benchmark_callable(
+            "common/gemm/numpy_ref (256x256x256 FP32)",
+            lambda: gemm_numpy_ref(a, b, accumulate_fp64=False),
+            warmup=warmup,
+            iters=iters,
+            flops=gemm_flops(m, n, k),
+            bytes_moved=gemm_bytes(m, n, k, dtype_bytes=4),
+        )
+    )
+
+    # Module A: Online Softmax 512x1024 FP32
+    s_rows, s_cols = 512, 1024
+    x_sm = rng.standard_normal((s_rows, s_cols)).astype(np.float32)
+    results.append(
+        benchmark_callable(
+            "common/online_softmax/numpy_ref (512x1024 FP32)",
+            lambda: online_softmax_numpy_ref(x_sm, block_size=128),
+            warmup=warmup,
+            iters=iters,
+            flops=online_softmax_flops(s_rows, s_cols),
+            bytes_moved=online_softmax_bytes(s_rows, s_cols, dtype_bytes=4, fused=True),
+        )
+    )
+
+    # Module A: RMSNorm 512x1024 FP32
+    w_rms = rng.uniform(0.5, 1.5, size=(s_cols,)).astype(np.float32)
+    results.append(
+        benchmark_callable(
+            "common/rmsnorm/numpy_ref (512x1024 FP32)",
+            lambda: rmsnorm_numpy_ref(x_sm, w_rms),
+            warmup=warmup,
+            iters=iters,
+            flops=rmsnorm_flops(s_rows, s_cols),
+            bytes_moved=rmsnorm_bytes(s_rows, s_cols, dtype_bytes=4, fused=True),
+        )
+    )
+
+    # Module A: FlashAttention-2 vs Standard Attention (B=1, H=4, N=128, D=64)
+    bs, nh, seq_n, hd = 1, 4, 128, 64
+    q = rng.standard_normal((bs, nh, seq_n, hd)).astype(np.float32)
+    kv_k = rng.standard_normal((bs, nh, seq_n, hd)).astype(np.float32)
+    v = rng.standard_normal((bs, nh, seq_n, hd)).astype(np.float32)
+    std_res = benchmark_callable(
+        "common/standard_attention/numpy_ref (1x4x128x64)",
+        lambda: standard_attention_numpy_ref(q, kv_k, v, causal=True),
+        warmup=warmup,
+        iters=iters,
+        flops=attention_flops(bs, nh, seq_n, hd, causal=True),
+        bytes_moved=flash_attention_traffic_analysis(
+            bs, nh, seq_n, hd, causal=True, block_m=32, dtype_bytes=4
+        ).standard_hbm_bytes,
+    )
+    results.append(std_res)
+    results.append(
+        benchmark_callable(
+            "common/flash_attention/numpy_ref (1x4x128x64)",
+            lambda: flash_attention_numpy_ref(q, kv_k, v, causal=True, block_m=32, block_n=32),
+            warmup=warmup,
+            iters=iters,
+            flops=attention_flops(bs, nh, seq_n, hd, causal=True),
+            bytes_moved=flash_attention_traffic_analysis(
+                bs, nh, seq_n, hd, causal=True, block_m=32, dtype_bytes=4
+            ).flash_hbm_bytes,
+            ref_median_ms=std_res.median_ms,
+        )
+    )
+
+    # Module B: Keys Cubic 1D Complex Interpolation (Na=64, Nr=512, K=1024)
+    na_c, nr_c, k_c = 64, 512, 1024
+    sig_re = rng.standard_normal((na_c, nr_c)).astype(np.float32)
+    sig_im = rng.standard_normal((na_c, nr_c)).astype(np.float32)
+    idx_f = rng.uniform(2.0, nr_c - 4.0, size=(na_c, k_c)).astype(np.float32)
+    cubic_tr = keys_cubic_traffic_analysis(na_c, nr_c, k_c, dtype_bytes=4)
+    results.append(
+        benchmark_callable(
+            "diff_sar/keys_cubic_interp/numpy_ref (64x512->1024)",
+            lambda: keys_cubic_interp_numpy_ref(sig_re, sig_im, idx_f),
+            warmup=warmup,
+            iters=iters,
+            flops=cubic_tr.flops,
+            bytes_moved=cubic_tr.fused_hbm_bytes,
+        )
+    )
+
+    # Module B: Time-Domain Complex Backprojection (Na=64, Nr=256, K=32x32=1024)
+    na_bp, nr_bp = 64, 256
+    apc = np.stack(
+        [
+            np.linspace(-20.0, 20.0, na_bp),
+            np.full(na_bp, -200.0),
+            np.full(na_bp, 150.0),
+        ],
+        axis=1,
+    ).astype(np.float32)
+    gx, gy = np.meshgrid(np.linspace(-10.0, 10.0, 32), np.linspace(-10.0, 10.0, 32), indexing="xy")
+    grid_xyz = np.stack([gx.ravel(), gy.ravel(), np.zeros(gx.size)], axis=1).astype(np.float32)
+    r0, dr = 200.0, 0.5
+    wn = two_way_wavenumber(5.0e9)
+    echo_re, echo_im = synthesize_point_target_echo(
+        apc,
+        np.array([[0.0, 0.0, 0.0]]),
+        np.array([1.0 + 0.0j]),
+        r0=r0,
+        dr=dr,
+        nr=nr_bp,
+        wavenumber=wn,
+        dtype=np.float32,
+    )
+    bp_tr = backprojection_traffic_analysis(na_bp, nr_bp, grid_xyz.shape[0], dtype_bytes=4)
+    results.append(
+        benchmark_callable(
+            "diff_sar/backprojection/numpy_ref (Na=64, K=1024)",
+            lambda: backprojection_numpy_ref(
+                echo_re, echo_im, apc, grid_xyz, r0=r0, dr=dr, wavenumber=wn
+            ),
+            warmup=warmup,
+            iters=iters,
+            flops=bp_tr.flops,
+            bytes_moved=bp_tr.fused_compulsory_hbm_bytes,
+        )
+    )
+    return results
+
+
+def render_analytical_tables(hardware: str = "H100_PCIE") -> tuple[str, dict[str, Any]]:
+    """Build exact analytical H100 Roofline & HBM traffic-reduction Markdown tables."""
+    hw = HARDWARE_PRESETS[hardware]
+    lines: list[str] = []
+    payload: dict[str, Any] = {"hardware": hw.name, "gemm": [], "flash_attention": [], "backprojection": []}
+
+    # 1. Analytical GEMM Roofline table
+    lines.append(f"### Analytical Roofline — Tiled GEMM ({hw.name}, FP32 / FP16 Tensor)")
+    lines.append(
+        "| Shape (M x N x K) | Precision | FLOPs (G) | Compulsory HBM | AI (FLOP/B) "
+        "| Ceiling (TFLOP/s) | Regime | Min Time (ms) |"
+    )
+    lines.append("| :--- | :---: | ---: | ---: | ---: | ---: | :---: | ---: |")
+    for m, n, k, prec, db in [
+        (1024, 1024, 1024, "fp32", 4),
+        (4096, 4096, 4096, "fp32", 4),
+        (4096, 4096, 4096, "fp16", 2),
+    ]:
+        spec = gemm_roofline_spec(m, n, k, dtype_bytes=db, hardware=hardware, precision=prec)
+        payload["gemm"].append(asdict(spec))
+        lines.append(
+            f"| `{m}x{n}x{k}` | {prec.upper()} | {spec.flops / 1e9:.2f} | {_format_mb(spec.bytes_moved)} "
+            f"| {spec.arithmetic_intensity:.1f} | {spec.roofline_ceiling_tflops:.1f} "
+            f"| {spec.regime} | {spec.theoretical_min_ms:.4f} |"
+        )
+
+    # 2. FlashAttention-2 vs Standard Attention HBM Proof
+    lines.append("")
+    lines.append("### Analytical HBM Traffic Proof — FlashAttention-2 vs. Standard Attention (B=1, H=8, D=64, FP16)")
+    lines.append(
+        "| Seq Len (N) | Mode | Std Interm. O(N^2) | Flash Interm. O(N) | Interm. Reduction "
+        "| Std HBM Traffic | Flash HBM Traffic | Traffic Reduction |"
+    )
+    lines.append("| ---: | :---: | ---: | ---: | ---: | ---: | ---: | ---: |")
+    for seq_n, causal in [(512, False), (2048, False), (4096, False), (4096, True), (8192, True)]:
+        rep = flash_attention_traffic_analysis(
+            1, 8, seq_n, 64, causal=causal, block_m=128, dtype_bytes=2
+        )
+        payload["flash_attention"].append(asdict(rep))
+        mode = "causal" if causal else "full"
+        lines.append(
+            f"| {seq_n} | {mode} | {_format_mb(rep.standard_intermediate_bytes)} "
+            f"| {_format_mb(rep.flash_intermediate_bytes)} | {rep.intermediate_memory_reduction:.0f}x "
+            f"| {_format_mb(rep.standard_hbm_bytes)} | {_format_mb(rep.flash_hbm_bytes)} "
+            f"| {rep.hbm_traffic_reduction:.2f}x |"
+        )
+
+    # 3. Fused BP vs Naive Gather-Based BP Roofline Shift
+    lines.append("")
+    lines.append(f"### Analytical HBM Traffic & Roofline Shift — Fused BP vs. Naive Gather BP ({hw.name}, FP32)")
+    lines.append(
+        "| Problem (Na, Nr, K) | Naive Peak Interm. | Naive HBM | Fused Compulsory HBM "
+        "| HBM Reduction | Naive AI | Fused AI | Regime Shift |"
+    )
+    lines.append("| :--- | ---: | ---: | ---: | ---: | ---: | ---: | :---: |")
+    for na, nr, k_side in [(256, 1024, 128), (512, 1024, 256), (1024, 2048, 512)]:
+        k_pix = k_side * k_side
+        rep = backprojection_traffic_analysis(
+            na, nr, k_pix, dtype_bytes=4, block_k=128, hardware=hardware
+        )
+        payload["backprojection"].append(asdict(rep))
+        lines.append(
+            f"| `Na={na}, Nr={nr}, {k_side}x{k_side}` | {_format_mb(rep.naive_peak_intermediate_bytes)} "
+            f"| {_format_mb(rep.naive_hbm_bytes)} | {_format_mb(rep.fused_compulsory_hbm_bytes)} "
+            f"| **{rep.compulsory_hbm_reduction:.1f}x** | {rep.naive_ai:.2f} "
+            f"| {rep.fused_compulsory_ai:.1f} | {rep.naive_regime} -> {rep.fused_compulsory_regime} |"
+        )
+
+    return "\n".join(lines), payload
+
+
+def run_gpu_triton_benchmarks(hardware: str = "H100_PCIE") -> list[BenchmarkResult] | None:
+    """Run CUDA-event-timed Triton vs PyTorch benchmarks automatically when CUDA + Triton exist."""
+    try:
+        import torch
+        import triton  # noqa: F401
+    except ImportError:
+        return None
+    if not torch.cuda.is_available():
+        return None
+
+    device = torch.device("cuda")
+    results: list[BenchmarkResult] = []
+
+    # 1. GEMM 2048x2048x2048 FP16
+    m = n = k = 2048
+    a = torch.randn((m, k), device=device, dtype=torch.float16)
+    b = torch.randn((k, n), device=device, dtype=torch.float16)
+    ref_gemm = benchmark_callable(
+        "torch.matmul (2048x2048x2048 FP16)",
+        lambda: torch.matmul(a, b),
+        warmup=10,
+        iters=30,
+        use_cuda_events=True,
+        flops=gemm_flops(m, n, k),
+        bytes_moved=gemm_bytes(m, n, k, dtype_bytes=2),
+        hardware=hardware,
+        precision="fp16",
+    )
+    results.append(ref_gemm)
+    results.append(
+        benchmark_callable(
+            "common/gemm/triton (2048x2048x2048 FP16)",
+            lambda: gemm_triton(a, b),
+            warmup=10,
+            iters=30,
+            use_cuda_events=True,
+            flops=gemm_flops(m, n, k),
+            bytes_moved=gemm_bytes(m, n, k, dtype_bytes=2),
+            hardware=hardware,
+            precision="fp16",
+            ref_median_ms=ref_gemm.median_ms,
+        )
+    )
+
+    # 2. Online Softmax & RMSNorm 4096x2048 FP32
+    rows, cols = 4096, 2048
+    x = torch.randn((rows, cols), device=device, dtype=torch.float32)
+    w = torch.ones((cols,), device=device, dtype=torch.float32)
+    ref_sm = benchmark_callable(
+        "torch.softmax (4096x2048 FP32)",
+        lambda: torch.softmax(x, dim=-1),
+        warmup=10,
+        iters=30,
+        use_cuda_events=True,
+        flops=online_softmax_flops(rows, cols),
+        bytes_moved=online_softmax_bytes(rows, cols, dtype_bytes=4, fused=True),
+        hardware=hardware,
+    )
+    results.append(ref_sm)
+    results.append(
+        benchmark_callable(
+            "common/online_softmax/triton (4096x2048 FP32)",
+            lambda: online_softmax_triton(x),
+            warmup=10,
+            iters=30,
+            use_cuda_events=True,
+            flops=online_softmax_flops(rows, cols),
+            bytes_moved=online_softmax_bytes(rows, cols, dtype_bytes=4, fused=True),
+            hardware=hardware,
+            ref_median_ms=ref_sm.median_ms,
+        )
+    )
+    results.append(
+        benchmark_callable(
+            "common/rmsnorm/triton (4096x2048 FP32)",
+            lambda: rmsnorm_triton(x, w),
+            warmup=10,
+            iters=30,
+            use_cuda_events=True,
+            flops=rmsnorm_flops(rows, cols),
+            bytes_moved=rmsnorm_bytes(rows, cols, dtype_bytes=4, fused=True),
+            hardware=hardware,
+        )
+    )
+
+    # 3. FlashAttention-2 (B=2, H=8, N=1024, D=64, FP16, causal)
+    q = torch.randn((2, 8, 1024, 64), device=device, dtype=torch.float16)
+    kv_k = torch.randn_like(q)
+    v = torch.randn_like(q)
+    fa_rep = flash_attention_traffic_analysis(2, 8, 1024, 64, causal=True, block_m=64, dtype_bytes=2)
+    results.append(
+        benchmark_callable(
+            "common/flash_attention/triton (2x8x1024x64 FP16 causal)",
+            lambda: flash_attention_triton(q, kv_k, v, causal=True),
+            warmup=10,
+            iters=30,
+            use_cuda_events=True,
+            flops=fa_rep.flops,
+            bytes_moved=fa_rep.flash_hbm_bytes,
+            hardware=hardware,
+            precision="fp16",
+        )
+    )
+
+    # 4. Keys Cubic Interp & Fused BP (Na=512, Nr=1024, K=256x256=65536, FP32)
+    na, nr, k_pix = 512, 1024, 256 * 256
+    sig_re = torch.randn((na, nr), device=device, dtype=torch.float32)
+    sig_im = torch.randn((na, nr), device=device, dtype=torch.float32)
+    idx_f = torch.empty((na, k_pix), device=device, dtype=torch.float32).uniform_(2.0, nr - 4.0)
+    cubic_rep = keys_cubic_traffic_analysis(na, nr, k_pix, dtype_bytes=4)
+    results.append(
+        benchmark_callable(
+            "diff_sar/keys_cubic_interp/triton (512x1024->65536 FP32)",
+            lambda: keys_cubic_interp_triton(sig_re, sig_im, idx_f),
+            warmup=10,
+            iters=30,
+            use_cuda_events=True,
+            flops=keys_cubic_flops(na, k_pix),
+            bytes_moved=cubic_rep.fused_hbm_bytes,
+            hardware=hardware,
+        )
+    )
+
+    apc = torch.stack(
+        [
+            torch.linspace(-50.0, 50.0, na, device=device),
+            torch.full((na,), -400.0, device=device),
+            torch.full((na,), 250.0, device=device),
+        ],
+        dim=1,
+    )
+    gx = torch.linspace(-25.0, 25.0, 256, device=device)
+    gy = torch.linspace(-25.0, 25.0, 256, device=device)
+    mgx, mgy = torch.meshgrid(gx, gy, indexing="xy")
+    grid_xyz = torch.stack([mgx.reshape(-1), mgy.reshape(-1), torch.zeros_like(mgx.reshape(-1))], dim=1)
+    bp_rep = backprojection_traffic_analysis(na, nr, k_pix, dtype_bytes=4, hardware=hardware)
+    results.append(
+        benchmark_callable(
+            "diff_sar/backprojection/triton (Na=512, Nr=1024, 256x256 FP32)",
+            lambda: backprojection_triton(
+                sig_re, sig_im, apc, grid_xyz, r0=350.0, dr=0.5, wavenumber=two_way_wavenumber(5.0e9)
+            ),
+            warmup=10,
+            iters=30,
+            use_cuda_events=True,
+            flops=backprojection_flops(na, k_pix),
+            bytes_moved=bp_rep.fused_compulsory_hbm_bytes,
+            hardware=hardware,
+        )
+    )
+    return results
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="HPC-Kernels-Lab CPU/Analytical/GPU Benchmark Runner")
+    parser.add_argument(
+        "--hardware",
+        default="H100_PCIE",
+        choices=sorted(HARDWARE_PRESETS),
+        help="Target hardware Roofline preset.",
+    )
+    parser.add_argument("--iters", type=int, default=10, help="CPU benchmark timed iterations.")
+    parser.add_argument("--warmup", type=int, default=3, help="CPU benchmark warmup iterations.")
+    parser.add_argument("--json-out", type=Path, default=None, help="Optional JSON report path.")
+    args = parser.parse_args()
+
+    print(f"# HPC-Kernels-Lab v0.1 Benchmark Report ({platform.system()} / {platform.machine()})\n")
+    print("## 1. Local CPU Reference Benchmarks (Verified Execution)\n")
+    cpu_results = run_cpu_reference_benchmarks(iters=args.iters, warmup=args.warmup)
+    print(render_markdown_table(cpu_results))
+
+    print("\n## 2. Analytical H100 Roofline & HBM Traffic-Reduction Models\n")
+    analytical_md, analytical_payload = render_analytical_tables(hardware=args.hardware)
+    print(analytical_md)
+
+    print("\n## 3. GPU Triton vs. PyTorch Benchmarks\n")
+    gpu_results = run_gpu_triton_benchmarks(hardware=args.hardware)
+    if gpu_results is None:
+        print(
+            "_Skipped on this host (PyTorch/Triton/CUDA not available). "
+            "Run `bash scripts/run_h100_benchmarks.sh` on an NVIDIA GPU host to measure live GPU timings._"
+        )
+    else:
+        print(render_markdown_table(gpu_results))
+
+    if args.json_out is not None:
+        args.json_out.parent.mkdir(parents=True, exist_ok=True)
+        out_data = {
+            "host": {"system": platform.system(), "machine": platform.machine()},
+            "cpu_reference": [asdict(r) for r in cpu_results],
+            "analytical": analytical_payload,
+            "gpu_triton": [asdict(r) for r in gpu_results] if gpu_results is not None else None,
+        }
+        args.json_out.write_text(json.dumps(out_data, indent=2), encoding="utf-8")
+        print(f"\nSaved JSON report to {args.json_out}")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

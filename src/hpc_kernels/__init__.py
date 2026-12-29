@@ -1,5 +1,6 @@
 """HPC-Kernels-Lab: Triton & CUDA C++ kernels for AI Infra and differentiable physics."""
 
+from hpc_kernels import common, diff_sar
 from hpc_kernels.core import (
     HARDWARE_PRESETS,
     BenchmarkResult,
@@ -27,7 +28,9 @@ __all__ = [
     "analyze_roofline",
     "assert_numerical_close",
     "benchmark_callable",
+    "common",
     "compare_arrays",
+    "diff_sar",
     "get_kernel",
     "list_kernels",
     "register_kernel",
