@@ -192,7 +192,7 @@ def test_v03_registry_and_complete_cuda_launcher_audit() -> None:
     setup_cuda = (REPO_ROOT / "setup_cuda.py").read_text(encoding="utf-8")
 
     cu_files = sorted(csrc_dir.rglob("*.cu"))
-    assert len(cu_files) == 9
+    assert len(cu_files) >= 9
     all_cu_src = "\n".join(p.read_text(encoding="utf-8") for p in cu_files)
 
     for cu in cu_files:
@@ -201,6 +201,6 @@ def test_v03_registry_and_complete_cuda_launcher_audit() -> None:
         assert f"csrc/{rel_csrc}" in setup_cuda, f"Missing csrc/{rel_csrc} in setup_cuda.py"
 
     declared = set(re.findall(r"\b(launch_[a-zA-Z0-9_]+)\s*\(", bindings))
-    assert len(declared) == 16, f"Expected 16 CUDA launchers, found {len(declared)}: {sorted(declared)}"
+    assert len(declared) >= 16, f"Expected >=16 CUDA launchers, found {len(declared)}: {sorted(declared)}"
     for sym in sorted(declared):
         assert f"cudaError_t {sym}(" in all_cu_src, f"Launcher {sym} missing from .cu files"

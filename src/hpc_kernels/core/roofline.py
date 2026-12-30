@@ -50,6 +50,12 @@ HARDWARE_PRESETS: dict[str, HardwareSpec] = {
         peak_fp16_tensor_tflops=330.0,
         hbm_bandwidth_gbs=1008.0,
     ),
+    "ASCEND_910B": HardwareSpec(
+        name="Huawei Ascend 910B (Da Vinci NPU)",
+        peak_fp32_tflops=80.0,
+        peak_fp16_tensor_tflops=320.0,
+        hbm_bandwidth_gbs=1200.0,
+    ),
 }
 
 

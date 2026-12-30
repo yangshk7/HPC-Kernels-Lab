@@ -44,6 +44,15 @@ cudaError_t launch_paged_attention_f32(
 cudaError_t launch_fp8_block_gemm_f32(
     const uint8_t* A, const uint8_t* B, const float* scale_a, const float* scale_b,
     float* C, int M, int N, int K, int block_k, int block_n, cudaStream_t stream);
+cudaError_t launch_flash_decoding_splitk_f32(
+    const float* q, const float* k, const float* v,
+    float* partial_out, float* partial_m, float* partial_l,
+    int batch_size, int num_heads, int num_kv_heads, int kv_len,
+    int head_dim, int num_splits, float scale, cudaStream_t stream);
+cudaError_t launch_flash_decoding_reduce_f32(
+    const float* partial_out, const float* partial_m, const float* partial_l,
+    float* out, int batch_size, int num_heads, int head_dim,
+    int num_splits, cudaStream_t stream);
 
 }  // namespace hpc_kernels::common
 
@@ -349,6 +358,53 @@ torch::Tensor py_fp8_block_gemm_f32(
     return c;
 }
 
+std::tuple<torch::Tensor, torch::Tensor, torch::Tensor> py_flash_decoding_splitk_f32(
+    torch::Tensor q, torch::Tensor k, torch::Tensor v, int num_splits, double scale) {
+    check_cuda_f32(q, "q");
+    check_cuda_f32(k, "k");
+    check_cuda_f32(v, "v");
+    TORCH_CHECK(q.dim() == 3 && k.dim() == 4 && v.dim() == 4, "Expected q (B,H,D) and k,v (B,H_kv,S_kv,D)");
+    TORCH_CHECK(num_splits >= 1, "num_splits must be >= 1");
+    const int batch_size = static_cast<int>(q.size(0));
+    const int num_heads = static_cast<int>(q.size(1));
+    const int head_dim = static_cast<int>(q.size(2));
+    const int num_kv_heads = static_cast<int>(k.size(1));
+    const int kv_len = static_cast<int>(k.size(2));
+    auto partial_out = torch::empty({batch_size, num_heads, num_splits, head_dim}, q.options());
+    auto partial_m = torch::empty({batch_size, num_heads, num_splits}, q.options());
+    auto partial_l = torch::empty({batch_size, num_heads, num_splits}, q.options());
+    auto stream = c10::cuda::getCurrentCUDAStream().stream();
+    check_cuda_err(
+        hpc_kernels::common::launch_flash_decoding_splitk_f32(
+            q.data_ptr<float>(), k.data_ptr<float>(), v.data_ptr<float>(),
+            partial_out.data_ptr<float>(), partial_m.data_ptr<float>(), partial_l.data_ptr<float>(),
+            batch_size, num_heads, num_kv_heads, kv_len, head_dim, num_splits,
+            static_cast<float>(scale), stream),
+        "flash_decoding_splitk_f32");
+    return {partial_out, partial_m, partial_l};
+}
+
+torch::Tensor py_flash_decoding_reduce_f32(
+    torch::Tensor partial_out, torch::Tensor partial_m, torch::Tensor partial_l) {
+    check_cuda_f32(partial_out, "partial_out");
+    check_cuda_f32(partial_m, "partial_m");
+    check_cuda_f32(partial_l, "partial_l");
+    TORCH_CHECK(partial_out.dim() == 4 && partial_m.dim() == 3 && partial_l.dim() == 3,
+                "Expected partial_out (B,H,S,D) and partial_m/l (B,H,S)");
+    const int batch_size = static_cast<int>(partial_out.size(0));
+    const int num_heads = static_cast<int>(partial_out.size(1));
+    const int num_splits = static_cast<int>(partial_out.size(2));
+    const int head_dim = static_cast<int>(partial_out.size(3));
+    auto out = torch::empty({batch_size, num_heads, head_dim}, partial_out.options());
+    auto stream = c10::cuda::getCurrentCUDAStream().stream();
+    check_cuda_err(
+        hpc_kernels::common::launch_flash_decoding_reduce_f32(
+            partial_out.data_ptr<float>(), partial_m.data_ptr<float>(), partial_l.data_ptr<float>(),
+            out.data_ptr<float>(), batch_size, num_heads, head_dim, num_splits, stream),
+        "flash_decoding_reduce_f32");
+    return out;
+}
+
 torch::Tensor py_weighted_laplacian_2d_f32(
     torch::Tensor u, torch::Tensor wx, torch::Tensor wy, c10::optional<torch::Tensor> diag_pin) {
     check_cuda_f32(u, "u");
@@ -383,6 +439,8 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     m.def("int8_gemm_dp4a", &py_int8_gemm_dp4a, "Tiled __dp4a W8A8 INT8 GEMM");
     m.def("paged_attention_f32", &py_paged_attention_f32, "Warp-Reduced PagedAttention KV-Cache Decode FP32");
     m.def("fp8_block_gemm_f32", &py_fp8_block_gemm_f32, "Block-Scaled FP8 E4M3FN GEMM FP32", py::arg("a_u8"), py::arg("b_u8"), py::arg("scale_a"), py::arg("scale_b"), py::arg("block_k") = 128, py::arg("block_n") = 128);
+    m.def("flash_decoding_splitk_f32", &py_flash_decoding_splitk_f32, "FlashDecoding Split-K Stage 1 Partial Attention FP32", py::arg("q"), py::arg("k"), py::arg("v"), py::arg("num_splits") = 16, py::arg("scale") = 0.08838834764831845);
+    m.def("flash_decoding_reduce_f32", &py_flash_decoding_reduce_f32, "FlashDecoding Split-K Stage 2 Exact LSE Reduce FP32");
     m.def("fused_keys_cubic_fwd_f32", &py_fused_keys_cubic_fwd_f32, "Fused Keys Cubic Complex Interpolation Forward FP32");
     m.def("fused_keys_cubic_bwd_f32", &py_fused_keys_cubic_bwd_f32, "Fused Keys Cubic Complex Interpolation Backward FP32");
     m.def("fused_bp_fwd_f32", &py_fused_bp_fwd_f32, "Register-Fused Time-Domain BP Forward FP32");

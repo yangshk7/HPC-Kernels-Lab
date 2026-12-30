@@ -23,6 +23,7 @@ if(HPC_KERNELS_ENABLE_CUDA)
         common/int8_gemm.cu
         common/paged_attention.cu
         common/fp8_gemm.cu
+        common/flash_decoding.cu
     )
 
     set(HPC_KERNELS_DIFF_SAR_CUDA_SOURCES

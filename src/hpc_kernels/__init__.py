@@ -2,12 +2,20 @@
 
 from hpc_kernels import common, diff_sar
 from hpc_kernels.core import (
+    ASCEND_910B_UB_CAPACITY_BYTES,
+    ASCEND_UB_ALIGN_BYTES,
     HARDWARE_PRESETS,
+    AscendUBTilingReport,
     BenchmarkResult,
+    CudaGraphAmortizationReport,
+    CudaGraphRunner,
     HardwareSpec,
     KernelSpec,
     NumericalReport,
     RooflineReport,
+    align32,
+    analyze_ascend_ub_tiling,
+    analyze_cuda_graph_amortization,
     analyze_roofline,
     assert_numerical_close,
     benchmark_callable,
@@ -19,12 +27,20 @@ from hpc_kernels.core import (
 )
 
 __all__ = [
+    "ASCEND_910B_UB_CAPACITY_BYTES",
+    "ASCEND_UB_ALIGN_BYTES",
+    "AscendUBTilingReport",
     "BenchmarkResult",
+    "CudaGraphAmortizationReport",
+    "CudaGraphRunner",
     "HARDWARE_PRESETS",
     "HardwareSpec",
     "KernelSpec",
     "NumericalReport",
     "RooflineReport",
+    "align32",
+    "analyze_ascend_ub_tiling",
+    "analyze_cuda_graph_amortization",
     "analyze_roofline",
     "assert_numerical_close",
     "benchmark_callable",
@@ -36,4 +52,4 @@ __all__ = [
     "register_kernel",
     "render_markdown_table",
 ]
-__version__ = "0.1.0"
+__version__ = "0.4.0"

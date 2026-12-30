@@ -27,6 +27,9 @@ from hpc_kernels.common import (  # noqa: E402
     flash_attention_numpy_ref,
     flash_attention_traffic_analysis,
     flash_attention_triton,
+    flash_decoding_flops,
+    flash_decoding_occupancy_analysis,
+    flash_decoding_splitk_numpy_ref,
     fp8_block_gemm_numpy_ref,
     fp8_gemm_traffic_analysis,
     gemm_bytes,
@@ -63,6 +66,8 @@ from hpc_kernels.common import (  # noqa: E402
 from hpc_kernels.core import (  # noqa: E402
     HARDWARE_PRESETS,
     BenchmarkResult,
+    analyze_ascend_ub_tiling,
+    analyze_cuda_graph_amortization,
     benchmark_callable,
     render_markdown_table,
 )
@@ -243,6 +248,22 @@ def run_cpu_reference_benchmarks(iters: int = 10, warmup: int = 3) -> list[Bench
         )
     )
 
+    # Module A v0.4: FlashDecoding Split-K GQA Decode (B=1, H=8/2, S_kv=256, D=64, splits=8)
+    fd_q = rng.standard_normal((1, 8, 64)).astype(np.float32)
+    fd_k = rng.standard_normal((1, 2, 256, 64)).astype(np.float32)
+    fd_v = rng.standard_normal((1, 2, 256, 64)).astype(np.float32)
+    fd_occ = flash_decoding_occupancy_analysis(1, 8, 2, 256, 64, num_splits=8, dtype_bytes=4)
+    results.append(
+        benchmark_callable(
+            "common/flash_decoding/numpy_ref (B=1,H=8/2,S=256,K=8)",
+            lambda: flash_decoding_splitk_numpy_ref(fd_q, fd_k, fd_v, num_splits=8),
+            warmup=warmup,
+            iters=iters,
+            flops=flash_decoding_flops(1, 8, 256, 64),
+            bytes_moved=fd_occ.splitk_total_hbm_bytes,
+        )
+    )
+
     # Module B v0.3: Generic 2D Weighted Neumann Laplacian (256x256 FP32)
     wl_u = rng.standard_normal((256, 256)).astype(np.float32)
     wl_wx = rng.uniform(0.1, 1.0, size=(255, 256)).astype(np.float32)
@@ -327,6 +348,7 @@ def render_analytical_tables(hardware: str = "H100_PCIE") -> tuple[str, dict[str
         "llm_fusion": [],
         "quant_gemm": [],
         "v03_serving_pde": [],
+        "v04_decode_ascend_graph": [],
         "backprojection": [],
     }
 
@@ -422,6 +444,90 @@ def render_analytical_tables(hardware: str = "H100_PCIE") -> tuple[str, dict[str
     lines.append(
         f"| `2D Weighted Laplacian SMEM Halo (1024x1024)` | {_format_mb(wl_rep.naive_hbm_bytes_per_iter)}/it "
         f"| {_format_mb(wl_rep.halo_tiled_hbm_bytes_per_iter)}/it | **{wl_rep.hbm_traffic_reduction:.2f}x HBM cut** | {wl_rep.regime} |"
+    )
+
+    # 4b. Module A/Core v0.4: FlashDecoding Split-K Occupancy, Ascend 910B Roofline & UB Tiling, CUDA Graph
+    lines.append("")
+    lines.append(
+        f"### Analytical v0.4 FlashDecoding Split-K, Ascend 910B UB/Roofline & CUDA Graph Amortization ({hw.name} + Ascend 910B)"
+    )
+    lines.append("| Operator / Architecture | Workload / Config | Baseline | Optimized | Gain / Utilization |")
+    lines.append("| :--- | :--- | ---: | ---: | ---: |")
+    fd_h100 = flash_decoding_occupancy_analysis(
+        1, 8, 2, 4096, 128, num_splits=16, dtype_bytes=2, hardware=hardware
+    )
+    fd_ascend = flash_decoding_occupancy_analysis(
+        1, 8, 2, 4096, 128, num_splits=4, dtype_bytes=2, hardware="ASCEND_910B"
+    )
+    asc_gemm = gemm_roofline_spec(
+        4096, 4096, 4096, dtype_bytes=2, hardware="ASCEND_910B", precision="fp16"
+    )
+    asc_rms_ub = analyze_ascend_ub_tiling(
+        "fused_rmsnorm",
+        4096,
+        4,
+        num_input_buffers=2,
+        num_output_buffers=1,
+        num_scratch_buffers=2,
+        double_buffer=True,
+    )
+    asc_cubic_ub = analyze_ascend_ub_tiling(
+        "fused_keys_cubic",
+        1024,
+        4,
+        num_input_buffers=9,
+        num_output_buffers=2,
+        num_scratch_buffers=4,
+        double_buffer=True,
+    )
+    cg_rep = analyze_cuda_graph_amortization(
+        120, 2.0, eager_launch_overhead_us=6.0, graph_launch_overhead_us=12.0
+    )
+    payload["v04_decode_ascend_graph"].extend(
+        [
+            asdict(fd_h100),
+            asdict(fd_ascend),
+            asdict(asc_gemm),
+            asdict(asc_rms_ub),
+            asdict(asc_cubic_ub),
+            asdict(cg_rep),
+        ]
+    )
+    lines.append(
+        f"| `FlashDecoding Split-K ({hw.name})` | `B=1, H=8/2, S=4096, D=128, K=16` "
+        f"| {fd_h100.standard_effective_bw_gbs:.1f} GB/s ({fd_h100.standard_sm_utilization * 100:.1f}% SM) "
+        f"| {fd_h100.effective_bw_gbs:.1f} GB/s ({fd_h100.splitk_sm_utilization * 100:.0f}% SM) "
+        f"| **{fd_h100.net_bandwidth_speedup:.2f}x BW speedup** |"
+    )
+    lines.append(
+        f"| `FlashDecoding Split-K (Ascend 910B)` | `B=1, H=8/2, S=4096, D=128, K=4` "
+        f"| {fd_ascend.standard_effective_bw_gbs:.1f} GB/s ({fd_ascend.standard_sm_utilization * 100:.1f}% Core) "
+        f"| {fd_ascend.effective_bw_gbs:.1f} GB/s ({fd_ascend.splitk_sm_utilization * 100:.0f}% Core) "
+        f"| **{fd_ascend.net_bandwidth_speedup:.2f}x BW speedup** |"
+    )
+    lines.append(
+        f"| `Ascend 910B FP16 Cube Roofline` | `4096x4096x4096 FP16` "
+        f"| Ridge {HARDWARE_PRESETS['ASCEND_910B'].ridge_point_fp16:.1f} FLOP/B "
+        f"| AI {asc_gemm.arithmetic_intensity:.1f} FLOP/B ({asc_gemm.theoretical_min_ms:.4f} ms) "
+        f"| **{asc_gemm.roofline_ceiling_tflops:.0f} TFLOP/s ({asc_gemm.regime})** |"
+    )
+    lines.append(
+        f"| `Ascend 910B UB Tiling (RMSNorm)` | `tile=4096 FP32, BUFFER_NUM=2` "
+        f"| 256.0 KB UB cap "
+        f"| {asc_rms_ub.total_ub_bytes / 1024.0:.1f} KB (32B aligned) "
+        f"| **{asc_rms_ub.ub_utilization_pct:.1f}% UB (max {asc_rms_ub.recommended_max_tile_elements})** |"
+    )
+    lines.append(
+        f"| `Ascend 910B UB Tiling (Keys Cubic)` | `tile=1024 FP32, BUFFER_NUM=2` "
+        f"| 256.0 KB UB cap "
+        f"| {asc_cubic_ub.total_ub_bytes / 1024.0:.1f} KB (32B aligned) "
+        f"| **{asc_cubic_ub.ub_utilization_pct:.1f}% UB (max {asc_cubic_ub.recommended_max_tile_elements})** |"
+    )
+    lines.append(
+        f"| `CUDA Graph Launch Amortization` | `120 kernels x 2.0 us (6us -> 12us)` "
+        f"| {cg_rep.eager_total_us:.1f} us ({cg_rep.eager_launch_fraction * 100:.1f}% launch) "
+        f"| {cg_rep.graph_total_us:.1f} us ({cg_rep.graph_launch_fraction * 100:.1f}% launch) "
+        f"| **{cg_rep.speedup:.2f}x step speedup** |"
     )
 
     # 5. Fused BP vs Naive Gather-Based BP Roofline Shift
@@ -614,7 +720,7 @@ def main() -> int:
     parser.add_argument("--json-out", type=Path, default=None, help="Optional JSON report path.")
     args = parser.parse_args()
 
-    print(f"# HPC-Kernels-Lab v0.3 Benchmark Report ({platform.system()} / {platform.machine()})\n")
+    print(f"# HPC-Kernels-Lab v0.4 Benchmark Report ({platform.system()} / {platform.machine()})\n")
     print("## 1. Local CPU Reference Benchmarks (Verified Execution)\n")
     cpu_results = run_cpu_reference_benchmarks(iters=args.iters, warmup=args.warmup)
     print(render_markdown_table(cpu_results))

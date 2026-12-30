@@ -1,4 +1,4 @@
-"""Module A: Universal AI Infrastructure operators (GEMM, Softmax, RMSNorm, FlashAttention-2, RoPE, SwiGLU, INT8 GEMM)."""
+"""Module A: Universal AI Infrastructure operators (GEMM, Softmax, RMSNorm, FlashAttention-2, FlashDecoding, RoPE, SwiGLU, INT8/FP8 GEMM, PagedAttention)."""
 
 from hpc_kernels.common.flash_attention import (
     FlashAttentionTrafficReport,
@@ -7,6 +7,14 @@ from hpc_kernels.common.flash_attention import (
     flash_attention_traffic_analysis,
     flash_attention_triton,
     standard_attention_numpy_ref,
+)
+from hpc_kernels.common.flash_decoding import (
+    HARDWARE_SM_COUNTS,
+    FlashDecodingOccupancyReport,
+    flash_decoding_flops,
+    flash_decoding_occupancy_analysis,
+    flash_decoding_splitk_numpy_ref,
+    flash_decoding_triton,
 )
 from hpc_kernels.common.fp8_gemm import (
     FP8_E4M3FN_MAX,
@@ -78,8 +86,10 @@ __all__ = [
     "FP8GemmRooflineReport",
     "FP8_E4M3FN_MAX",
     "FlashAttentionTrafficReport",
+    "FlashDecodingOccupancyReport",
     "FusionTrafficReport",
     "GemmRooflineSpec",
+    "HARDWARE_SM_COUNTS",
     "PagedAttentionRooflineReport",
     "QuantErrorReport",
     "QuantGemmRooflineReport",
@@ -91,6 +101,10 @@ __all__ = [
     "flash_attention_numpy_ref",
     "flash_attention_traffic_analysis",
     "flash_attention_triton",
+    "flash_decoding_flops",
+    "flash_decoding_occupancy_analysis",
+    "flash_decoding_splitk_numpy_ref",
+    "flash_decoding_triton",
     "fp8_block_gemm_numpy_ref",
     "fp8_block_gemm_triton",
     "fp8_e4m3fn_decode",

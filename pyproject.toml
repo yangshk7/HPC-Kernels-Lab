@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "hpc-kernels-lab"
-version = "0.3.0"
+version = "0.4.0"
 description = "High-performance Triton & CUDA C++ kernels for AI Infra primitives and differentiable radar/scientific operators, with Roofline profiling and autograd verification."
 readme = "README.md"
 license = { file = "LICENSE" }
