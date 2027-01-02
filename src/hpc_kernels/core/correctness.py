@@ -34,8 +34,11 @@ def compare_arrays(
     rtol: float = 1e-4,
 ) -> NumericalReport:
     """Compute max absolute error, relative L2 error, cosine similarity, and finiteness."""
-    cand = _to_numpy(candidate).astype(np.complex128 if np.iscomplexobj(candidate) else np.float64)
-    ref = _to_numpy(reference).astype(cand.dtype)
+    cand_raw = _to_numpy(candidate)
+    ref_raw = _to_numpy(reference)
+    target_dtype = np.complex128 if (np.iscomplexobj(cand_raw) or np.iscomplexobj(ref_raw)) else np.float64
+    cand = cand_raw.astype(target_dtype)
+    ref = ref_raw.astype(target_dtype)
     if cand.shape != ref.shape:
         raise ValueError(f"Shape mismatch: candidate {cand.shape} != reference {ref.shape}")
 
