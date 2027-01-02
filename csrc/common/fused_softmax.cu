@@ -5,6 +5,7 @@
 #include <cuda_runtime.h>
 #include <cfloat>
 #include <cmath>
+#include <cstddef>
 
 namespace hpc_kernels::common {
 
@@ -181,6 +182,9 @@ cudaError_t launch_fused_online_softmax_f32(
     int rows,
     int cols,
     cudaStream_t stream = nullptr) {
+    if (rows <= 0 || cols <= 0) {
+        return cudaErrorInvalidValue;
+    }
     const int threads = choose_block_threads(cols);
     fused_online_softmax_f32_kernel<<<rows, threads, 0, stream>>>(X, Y, rows, cols);
     return cudaGetLastError();
@@ -194,6 +198,9 @@ cudaError_t launch_fused_rmsnorm_f32(
     int cols,
     float eps,
     cudaStream_t stream = nullptr) {
+    if (rows <= 0 || cols <= 0) {
+        return cudaErrorInvalidValue;
+    }
     const int threads = choose_block_threads(cols);
     fused_rmsnorm_f32_kernel<<<rows, threads, 0, stream>>>(X, W, Y, rows, cols, eps);
     return cudaGetLastError();

@@ -301,7 +301,8 @@ def fp8_block_gemm_triton(
     if not (a_fp8.is_cuda and b_fp8.is_cuda):
         raise ValueError("fp8_block_gemm_triton expects CUDA FP8 tensors.")
     a_c = a_fp8.contiguous()
-    b_c = b_fp8.contiguous()
+    # Preserve column-major (K-contiguous) layout when provided for optimal Hopper FP8 wgmma.
+    b_c = b_fp8 if (b_fp8.is_contiguous() or b_fp8.t().is_contiguous()) else b_fp8.contiguous()
     sa_c = scale_a.contiguous()
     sb_c = scale_b.contiguous()
     m, k = a_c.shape

@@ -3,6 +3,7 @@
 
 #include <cuda_runtime.h>
 #include <cmath>
+#include <cstddef>
 
 namespace hpc_kernels::diff_sar {
 
@@ -163,6 +164,9 @@ cudaError_t launch_fused_keys_cubic_fwd_f32(
     int nr,
     int k_len,
     cudaStream_t stream = nullptr) {
+    if (na <= 0 || nr <= 0 || k_len <= 0) {
+        return cudaErrorInvalidValue;
+    }
     const dim3 block(kBlockK);
     const dim3 grid((k_len + kBlockK - 1) / kBlockK, na);
     fused_keys_cubic_fwd_f32_kernel<<<grid, block, 0, stream>>>(
@@ -183,6 +187,9 @@ cudaError_t launch_fused_keys_cubic_bwd_f32(
     int nr,
     int k_len,
     cudaStream_t stream = nullptr) {
+    if (na <= 0 || nr <= 0 || k_len <= 0) {
+        return cudaErrorInvalidValue;
+    }
     const dim3 block(kBlockK);
     const dim3 grid((k_len + kBlockK - 1) / kBlockK, na);
     fused_keys_cubic_bwd_f32_kernel<<<grid, block, 0, stream>>>(

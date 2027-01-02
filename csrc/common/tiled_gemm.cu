@@ -3,6 +3,7 @@
 // Variant 2: float4 vectorized 128-bit global loads with 2D register blocking (BM=64, BN=64, BK=16)
 
 #include <cuda_runtime.h>
+#include <cstddef>
 #include <cstdint>
 
 namespace hpc_kernels::common {
@@ -38,8 +39,8 @@ __global__ void tiled_gemm_smem_f32_kernel(
         const int a_col = t * kTile32 + tx;
         const int b_row = t * kTile32 + ty;
 
-        As[ty][tx] = (row < M && a_col < K) ? __ldg(&A[row * K + a_col]) : 0.0f;
-        Bs[ty][tx] = (b_row < K && col < N) ? __ldg(&B[b_row * N + col]) : 0.0f;
+        As[ty][tx] = (row < M && a_col < K) ? __ldg(&A[static_cast<size_t>(row) * K + a_col]) : 0.0f;
+        Bs[ty][tx] = (b_row < K && col < N) ? __ldg(&B[static_cast<size_t>(b_row) * N + col]) : 0.0f;
         __syncthreads();
 
         #pragma unroll
@@ -50,7 +51,7 @@ __global__ void tiled_gemm_smem_f32_kernel(
     }
 
     if (row < M && col < N) {
-        C[row * N + col] = acc;
+        C[static_cast<size_t>(row) * N + col] = acc;
     }
 }
 
@@ -109,12 +110,13 @@ __global__ void tiled_gemm_vec4_f32_kernel(
         const int g_a_col = k_base + a_load_col;
         float4 a_vec = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
         if (g_a_row < M && g_a_col + 3 < K) {
-            a_vec = *reinterpret_cast<const float4*>(&A[g_a_row * K + g_a_col]);
+            a_vec = *reinterpret_cast<const float4*>(&A[static_cast<size_t>(g_a_row) * K + g_a_col]);
         } else if (g_a_row < M) {
-            a_vec.x = (g_a_col + 0 < K) ? A[g_a_row * K + g_a_col + 0] : 0.0f;
-            a_vec.y = (g_a_col + 1 < K) ? A[g_a_row * K + g_a_col + 1] : 0.0f;
-            a_vec.z = (g_a_col + 2 < K) ? A[g_a_row * K + g_a_col + 2] : 0.0f;
-            a_vec.w = (g_a_col + 3 < K) ? A[g_a_row * K + g_a_col + 3] : 0.0f;
+            const size_t a_off = static_cast<size_t>(g_a_row) * K + g_a_col;
+            a_vec.x = (g_a_col + 0 < K) ? A[a_off + 0] : 0.0f;
+            a_vec.y = (g_a_col + 1 < K) ? A[a_off + 1] : 0.0f;
+            a_vec.z = (g_a_col + 2 < K) ? A[a_off + 2] : 0.0f;
+            a_vec.w = (g_a_col + 3 < K) ? A[a_off + 3] : 0.0f;
         }
         As[a_load_col + 0][a_load_row] = a_vec.x;
         As[a_load_col + 1][a_load_row] = a_vec.y;
@@ -126,12 +128,13 @@ __global__ void tiled_gemm_vec4_f32_kernel(
         const int g_b_col = block_col + b_load_col;
         float4 b_vec = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
         if (g_b_row < K && g_b_col + 3 < N) {
-            b_vec = *reinterpret_cast<const float4*>(&B[g_b_row * N + g_b_col]);
+            b_vec = *reinterpret_cast<const float4*>(&B[static_cast<size_t>(g_b_row) * N + g_b_col]);
         } else if (g_b_row < K) {
-            b_vec.x = (g_b_col + 0 < N) ? B[g_b_row * N + g_b_col + 0] : 0.0f;
-            b_vec.y = (g_b_col + 1 < N) ? B[g_b_row * N + g_b_col + 1] : 0.0f;
-            b_vec.z = (g_b_col + 2 < N) ? B[g_b_row * N + g_b_col + 2] : 0.0f;
-            b_vec.w = (g_b_col + 3 < N) ? B[g_b_row * N + g_b_col + 3] : 0.0f;
+            const size_t b_off = static_cast<size_t>(g_b_row) * N + g_b_col;
+            b_vec.x = (g_b_col + 0 < N) ? B[b_off + 0] : 0.0f;
+            b_vec.y = (g_b_col + 1 < N) ? B[b_off + 1] : 0.0f;
+            b_vec.z = (g_b_col + 2 < N) ? B[b_off + 2] : 0.0f;
+            b_vec.w = (g_b_col + 3 < N) ? B[b_off + 3] : 0.0f;
         }
         Bs[b_load_row][b_load_col + 0] = b_vec.x;
         Bs[b_load_row][b_load_col + 1] = b_vec.y;
@@ -170,12 +173,12 @@ __global__ void tiled_gemm_vec4_f32_kernel(
         const int g_col = block_col + thread_col;
         if (g_row < M && g_col + 3 < N) {
             float4 out_vec = make_float4(acc[i][0], acc[i][1], acc[i][2], acc[i][3]);
-            *reinterpret_cast<float4*>(&C[g_row * N + g_col]) = out_vec;
+            *reinterpret_cast<float4*>(&C[static_cast<size_t>(g_row) * N + g_col]) = out_vec;
         } else if (g_row < M) {
             #pragma unroll
             for (int j = 0; j < kTN; ++j) {
                 if (g_col + j < N) {
-                    C[g_row * N + g_col + j] = acc[i][j];
+                    C[static_cast<size_t>(g_row) * N + g_col + j] = acc[i][j];
                 }
             }
         }
@@ -196,6 +199,9 @@ cudaError_t launch_tiled_gemm_f32(
     int N,
     int K,
     cudaStream_t stream = nullptr) {
+    if (M <= 0 || N <= 0 || K <= 0) {
+        return cudaErrorInvalidValue;
+    }
     const dim3 block(kTile32, kTile32);
     const dim3 grid((N + kTile32 - 1) / kTile32, (M + kTile32 - 1) / kTile32);
     tiled_gemm_smem_f32_kernel<<<grid, block, 0, stream>>>(A, B, C, M, N, K);
@@ -210,6 +216,9 @@ cudaError_t launch_tiled_gemm_vec4_f32(
     int N,
     int K,
     cudaStream_t stream = nullptr) {
+    if (M <= 0 || N <= 0 || K <= 0) {
+        return cudaErrorInvalidValue;
+    }
     if ((K % 4) != 0 || (N % 4) != 0 || !is_aligned_16(A) || !is_aligned_16(B) || !is_aligned_16(C)) {
         return launch_tiled_gemm_f32(A, B, C, M, N, K, stream);
     }

@@ -7,6 +7,7 @@
 #include <cuda_runtime.h>
 #include <cfloat>
 #include <cmath>
+#include <cstddef>
 #include <cstdint>
 
 namespace hpc_kernels::common {
@@ -210,7 +211,8 @@ cudaError_t launch_flash_decoding_splitk_f32(
     int num_splits,
     float scale,
     cudaStream_t stream = nullptr) {
-    if (batch_size <= 0 || num_heads <= 0 || num_kv_heads <= 0 || num_splits <= 0 || head_dim <= 0) {
+    if (batch_size <= 0 || num_heads <= 0 || num_kv_heads <= 0 || (num_heads % num_kv_heads) != 0 ||
+        kv_len < 0 || num_splits <= 0 || head_dim <= 0 || head_dim > kMaxHeadDim) {
         return cudaErrorInvalidValue;
     }
     const dim3 grid(batch_size, num_heads, num_splits);

@@ -22,7 +22,7 @@ def _run(cmd: list[str], label: str) -> int:
 def main() -> int:
     basetemp = REPO_ROOT / ".pytest_tmp"
     checks: list[tuple[str, list[str]]] = [
-        ("ruff-lint", [sys.executable, "-m", "ruff", "check", "src", "scripts", "tests"]),
+        ("ruff-lint", [sys.executable, "-m", "ruff", "check", "src", "scripts", "tests", "benchmarks", "setup_cuda.py"]),
         ("pytest", [sys.executable, "-m", "pytest", "-v", f"--basetemp={basetemp}"]),
     ]
     for label, cmd in checks:

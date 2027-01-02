@@ -6,6 +6,7 @@
 
 #include <cuda_runtime.h>
 #include <cmath>
+#include <cstddef>
 
 namespace hpc_kernels::diff_sar {
 
@@ -295,6 +296,9 @@ cudaError_t launch_fused_bp_fwd_f32(
     float dr,
     float wavenumber,
     cudaStream_t stream = nullptr) {
+    if (na <= 0 || nr <= 0 || k_len <= 0 || dr <= 0.0f) {
+        return cudaErrorInvalidValue;
+    }
     const dim3 block(kBlockThreads);
     const dim3 grid((k_len + kBlockThreads - 1) / kBlockThreads);
     fused_bp_fwd_f32_kernel<<<grid, block, 0, stream>>>(
@@ -320,6 +324,9 @@ cudaError_t launch_fused_bp_bwd_f32(
     float dr,
     float wavenumber,
     cudaStream_t stream = nullptr) {
+    if (na <= 0 || nr <= 0 || k_len <= 0 || dr <= 0.0f) {
+        return cudaErrorInvalidValue;
+    }
     const dim3 block(kBlockThreads);
     const dim3 grid(na);
     fused_bp_bwd_f32_kernel<<<grid, block, 0, stream>>>(

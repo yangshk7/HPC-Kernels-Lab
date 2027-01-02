@@ -82,6 +82,9 @@ cudaError_t launch_weighted_laplacian_2d_f32(
     int nx,
     int ny,
     cudaStream_t stream = nullptr) {
+    if (nx <= 1 || ny <= 1) {
+        return cudaErrorInvalidValue;
+    }
     const dim3 block(kTileXY, kTileXY);
     const dim3 grid((nx + kTileXY - 1) / kTileXY, (ny + kTileXY - 1) / kTileXY);
     weighted_laplacian_smem_f32_kernel<<<grid, block, 0, stream>>>(u, wx, wy, diag_pin, out, nx, ny);

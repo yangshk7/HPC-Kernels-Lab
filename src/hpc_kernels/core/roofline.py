@@ -91,12 +91,14 @@ def analyze_roofline(
     achieved_tflops = (flops / elapsed_s) / 1e12
     achieved_bw_gbs = (bytes_moved / elapsed_s) / 1e9
 
-    if precision.lower() in {"fp16", "bf16", "tensor"}:
+    if precision.lower() == "fp8":
+        peak_tflops = hw.peak_fp16_tensor_tflops * 2.0
+    elif precision.lower() in {"fp16", "bf16", "tensor"}:
         peak_tflops = hw.peak_fp16_tensor_tflops
     elif precision.lower() == "fp32":
         peak_tflops = hw.peak_fp32_tflops
     else:
-        raise ValueError(f"Unsupported precision {precision!r}; expected 'fp32' or 'fp16'")
+        raise ValueError(f"Unsupported precision {precision!r}; expected 'fp32', 'fp16', or 'fp8'")
 
     mem_ceiling_tflops = (hw.hbm_bandwidth_gbs * 1e9 * ai) / 1e12
     ceiling_tflops = min(peak_tflops, mem_ceiling_tflops)

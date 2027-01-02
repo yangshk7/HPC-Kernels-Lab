@@ -3,6 +3,7 @@
 // with shared-memory tiling and zero FP rounding drift during K-dimension accumulation.
 
 #include <cuda_runtime.h>
+#include <cstddef>
 #include <cstdint>
 
 namespace hpc_kernels::common {
@@ -93,6 +94,9 @@ cudaError_t launch_int8_gemm_dp4a(
     int N,
     int K,
     cudaStream_t stream = nullptr) {
+    if (M <= 0 || N <= 0 || K <= 0) {
+        return cudaErrorInvalidValue;
+    }
     const dim3 block(kTileN, kTileM);
     const dim3 grid((N + kTileN - 1) / kTileN, (M + kTileM - 1) / kTileM);
     int8_gemm_dp4a_kernel<<<grid, block, 0, stream>>>(A, B, scale_a, scale_b, C, M, N, K);

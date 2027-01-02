@@ -4,6 +4,7 @@
 
 #include <cuda_runtime.h>
 #include <cmath>
+#include <cstddef>
 #include <cstdint>
 
 namespace hpc_kernels::common {
@@ -158,6 +159,9 @@ cudaError_t launch_fused_rope_fwd_f32(
     int seq_len,
     int half_dim,
     cudaStream_t stream = nullptr) {
+    if (total_rows <= 0 || seq_len <= 0 || half_dim <= 0) {
+        return cudaErrorInvalidValue;
+    }
     const size_t total_pairs = static_cast<size_t>(total_rows) * static_cast<size_t>(half_dim);
     const int grid = static_cast<int>((total_pairs + kBlockThreads - 1) / kBlockThreads);
     fused_rope_fwd_f32_kernel<<<grid, kBlockThreads, 0, stream>>>(
@@ -174,6 +178,9 @@ cudaError_t launch_fused_rope_bwd_f32(
     int seq_len,
     int half_dim,
     cudaStream_t stream = nullptr) {
+    if (total_rows <= 0 || seq_len <= 0 || half_dim <= 0) {
+        return cudaErrorInvalidValue;
+    }
     const size_t total_pairs = static_cast<size_t>(total_rows) * static_cast<size_t>(half_dim);
     const int grid = static_cast<int>((total_pairs + kBlockThreads - 1) / kBlockThreads);
     fused_rope_bwd_f32_kernel<<<grid, kBlockThreads, 0, stream>>>(
@@ -187,6 +194,9 @@ cudaError_t launch_fused_swiglu_fwd_f32(
     float* out,
     size_t n_elems,
     cudaStream_t stream = nullptr) {
+    if (n_elems == 0) {
+        return cudaSuccess;
+    }
     if ((n_elems % 4) == 0 && is_aligned_16(gate) && is_aligned_16(up) && is_aligned_16(out)) {
         const size_t n_vec4 = n_elems / 4;
         const int grid = static_cast<int>((n_vec4 + kBlockThreads - 1) / kBlockThreads);
@@ -210,6 +220,9 @@ cudaError_t launch_fused_swiglu_bwd_f32(
     float* grad_up,
     size_t n_elems,
     cudaStream_t stream = nullptr) {
+    if (n_elems == 0) {
+        return cudaSuccess;
+    }
     const int grid = static_cast<int>((n_elems + kBlockThreads - 1) / kBlockThreads);
     fused_swiglu_bwd_f32_kernel<<<grid, kBlockThreads, 0, stream>>>(
         grad_out, gate, up, grad_gate, grad_up, n_elems);

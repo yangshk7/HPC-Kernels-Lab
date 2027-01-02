@@ -4,6 +4,7 @@
 
 #include <cuda_runtime.h>
 #include <cmath>
+#include <cstddef>
 #include <cstdint>
 
 namespace hpc_kernels::common {
@@ -16,6 +17,9 @@ __device__ __forceinline__ float decode_e4m3fn(uint8_t code) {
     const float sign = (code & 0x80u) ? -1.0f : 1.0f;
     const int exp = (code >> 3) & 0x0Fu;
     const int mant = code & 0x07u;
+    if (exp == 15 && mant == 7) {
+        return NAN;  // OCP E4M3FN NaN (0x7F / 0xFF)
+    }
     if (exp == 0) {
         return sign * ldexpf(static_cast<float>(mant), -9);  // 2^-6 * (mant / 8)
     }
@@ -91,6 +95,9 @@ cudaError_t launch_fp8_block_gemm_f32(
     int block_k,
     int block_n,
     cudaStream_t stream = nullptr) {
+    if (M <= 0 || N <= 0 || K <= 0 || block_k <= 0 || block_n <= 0) {
+        return cudaErrorInvalidValue;
+    }
     const dim3 block(kTile, kTile);
     const dim3 grid((N + kTile - 1) / kTile, (M + kTile - 1) / kTile);
     fp8_block_gemm_f32_kernel<<<grid, block, 0, stream>>>(

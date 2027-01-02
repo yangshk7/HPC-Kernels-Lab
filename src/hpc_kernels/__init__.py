@@ -52,4 +52,4 @@ __all__ = [
     "register_kernel",
     "render_markdown_table",
 ]
-__version__ = "0.4.0"
+__version__ = "0.5.0"

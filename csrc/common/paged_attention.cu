@@ -5,6 +5,7 @@
 #include <cuda_runtime.h>
 #include <cfloat>
 #include <cmath>
+#include <cstddef>
 #include <cstdint>
 
 namespace hpc_kernels::common {
@@ -56,7 +57,7 @@ __global__ void paged_attention_v1_f32_kernel(
     // Cache query vector and running output accumulator in registers (up to 8 floats/lane for D<=256).
     float q_reg[kMaxHeadDim / kWarpSize];
     float acc_reg[kMaxHeadDim / kWarpSize];
-    const int iters_d = (head_dim + kWarpSize - 1) / kWarpSize;
+    const int iters_d = min((head_dim + kWarpSize - 1) / kWarpSize, kMaxHeadDim / kWarpSize);
 
     #pragma unroll
     for (int i = 0; i < (kMaxHeadDim / kWarpSize); ++i) {
@@ -129,6 +130,10 @@ cudaError_t launch_paged_attention_f32(
     int max_blocks_per_seq,
     float scale,
     cudaStream_t stream = nullptr) {
+    if (batch_size <= 0 || num_heads <= 0 || num_kv_heads <= 0 || (num_heads % num_kv_heads) != 0 ||
+        block_size <= 0 || head_dim <= 0 || head_dim > kMaxHeadDim || max_blocks_per_seq <= 0) {
+        return cudaErrorInvalidValue;
+    }
     const dim3 grid(batch_size, num_heads);
     const dim3 block(kWarpSize);
     paged_attention_v1_f32_kernel<<<grid, block, 0, stream>>>(

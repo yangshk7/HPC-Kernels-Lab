@@ -1,7 +1,7 @@
 """Optional PyTorch CUDA C++20 extension builder for GPU hosts.
 
 Usage on an NVIDIA GPU host (Ampere A100 / Ada RTX 4090 / Hopper H100):
-    python setup_cuda.py build_ext --inplace
+    TORCH_CUDA_ARCH_LIST="9.0" python setup_cuda.py build_ext --inplace
 """
 
 from __future__ import annotations
@@ -36,9 +36,12 @@ def build_extension() -> None:
             "Building the native CUDA extension requires PyTorch with CUDA toolkit installed."
         ) from exc
 
-    arch_list = os.environ.get("TORCH_CUDA_ARCH_LIST", "8.0;8.9;9.0")
-    os.environ.setdefault("TORCH_CUDA_ARCH_LIST", arch_list)
+    # Honor explicit TORCH_CUDA_ARCH_LIST (e.g. "9.0" on H100); fallback to Ampere/Ada/Hopper.
+    arch_list = os.environ.get("TORCH_CUDA_ARCH_LIST", "").strip() or "8.0;8.9;9.0"
+    os.environ["TORCH_CUDA_ARCH_LIST"] = arch_list
 
+    # Note: intentionally omit --use_fast_math so sincosf(wavenumber * R) in SAR BP
+    # retains full Payne-Hanek range reduction instead of hardware SFU __sincosf drift.
     ext = CUDAExtension(
         name="hpc_kernels._cuda_ext",
         sources=CUDA_SOURCES,
@@ -49,13 +52,14 @@ def build_extension() -> None:
                 "-std=c++17",
                 "--expt-relaxed-constexpr",
                 "-lineinfo",
-                "--use_fast_math",
             ],
         },
     )
     setup(
         name="hpc-kernels-cuda-ext",
-        version="0.4.0",
+        version="0.5.0",
+        package_dir={"": "src"},
+        packages=["hpc_kernels"],
         ext_modules=[ext],
         cmdclass={"build_ext": BuildExtension},
     )

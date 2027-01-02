@@ -240,13 +240,13 @@ if triton is not None and tl is not None:  # pragma: no cover - GPU execution pa
             scores = tl.where(t_mask, scores, -float("inf"))
             m_blk = tl.max(scores, axis=0)
             m_new = tl.maximum(m_i, m_blk)
-            alpha = tl.exp(m_i - m_new)
+            alpha = tl.where(m_i == -float("inf"), 0.0, tl.exp(m_i - m_new))
             p_exp = tl.exp(scores - m_new)
             l_i = l_i * alpha + tl.sum(p_exp, axis=0)
             acc = acc * alpha + tl.sum(p_exp[:, None] * v_blk, axis=0)
             m_i = m_new
 
-        tl.store(out_ptr + b_idx * stride_ob + h_idx * stride_oh + offs_d, acc / l_i)
+        tl.store(out_ptr + b_idx * stride_ob + h_idx * stride_oh + offs_d, acc / tl.maximum(l_i, 1e-12))
 
 
 @register_kernel(

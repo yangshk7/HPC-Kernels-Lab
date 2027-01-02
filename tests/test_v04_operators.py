@@ -168,8 +168,8 @@ def test_ascend_910b_roofline_ub_tiling_and_ascendc_static_audit() -> None:
     assert overflow_rep.aligned_tile_bytes % 32 == 0
     assert overflow_rep.recommended_max_tile_elements == 8192
 
-    # 3. Static audit of Ascend C source kernels under csrc/ascendc/.
-    ascend_dir = REPO_ROOT / "csrc" / "ascendc"
+    # 3. Static audit of Ascend C design-note sources archived under docs/ascend_design_notes/.
+    ascend_dir = REPO_ROOT / "docs" / "ascend_design_notes"
     assert (ascend_dir / "README.md").is_file()
     cpp_files = sorted(ascend_dir.glob("*.cpp"))
     assert len(cpp_files) >= 2
@@ -231,12 +231,14 @@ def test_cuda_graph_runner_eager_fallback_and_amortization_model() -> None:
 
 
 def test_v04_registry_version_and_complete_10_cu_18_launcher_audit() -> None:
-    assert hpc_kernels.__version__ == "0.4.0"
+    version = hpc_kernels.__version__
+    major_minor = tuple(int(p) for p in version.split(".")[:2])
+    assert major_minor >= (0, 4)
 
     pyproject = (REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8")
     setup_cuda = (REPO_ROOT / "setup_cuda.py").read_text(encoding="utf-8")
-    assert 'version = "0.4.0"' in pyproject
-    assert 'version="0.4.0"' in setup_cuda
+    assert f'version = "{version}"' in pyproject
+    assert f'version="{version}"' in setup_cuda
 
     reg_common = set(list_kernels(domain="common"))
     assert "common/flash_decoding/numpy_ref" in reg_common
